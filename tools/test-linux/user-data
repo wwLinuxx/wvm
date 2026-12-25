@@ -1,0 +1,12 @@
+#cloud-config
+# Answers for Ubuntu Server: the whole first disk, the user "test" (password: test).
+autoinstall:
+  version: 1
+  identity: {hostname: linux-test, username: test, password: "$6$wvmtest$/AQ5JsDx79Cq33WMv0LMZI/EnZVcN24ePrb04TM/jTUrZniMZAcNsmKGtEQPxpnE25jAI0PhbxcYn5J50IW3H/"}
+  ssh: {install-server: true, authorized-keys: ["@KEY@"]}
+  storage: {layout: {name: direct}}
+  packages: [open-vm-tools]
+  # No security updates: Ubuntu 20.04 loads them for 20 minutes, and then its installer stops, as one package asks about a changed setting.
+  apt: {disable_suites: [security]}
+  late-commands:
+    - echo 'test ALL=(ALL) NOPASSWD:ALL' > /target/etc/sudoers.d/test

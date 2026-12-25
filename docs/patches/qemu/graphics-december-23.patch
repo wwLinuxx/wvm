@@ -1,0 +1,3016 @@
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/include/vmware_vga_dxvk.h b/src/qemu/hw/display/vmsvga3d/include/vmware_vga_dxvk.h
+--- a/src/qemu/hw/display/vmsvga3d/include/vmware_vga_dxvk.h	2026-12-22 05:07:58
++++ b/src/qemu/hw/display/vmsvga3d/include/vmware_vga_dxvk.h	2026-12-23 06:57:44
+@@ -250,6 +250,9 @@
+     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface);
+ bool vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(
+     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface);
++bool vmsvga3d_dxvk_d3d9_present_to_d3d11(
++    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source,
++    VMSVGA3DDxvkSurface *destination);
+ void vmsvga3d_dxvk_surface_evict_d3d9_only(VMSVGA3DDxvkSurface *surface);
+ uint32_t vmsvga3d_dxvk_d3d11_surface_native_format(
+     const VMSVGA3DDxvkSurface *surface);
+@@ -274,6 +277,25 @@
+     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface, uint32_t subresource,
+     void *data, uint32_t row_bytes, uint32_t row_pitch, uint32_t row_count,
+     uint32_t depth_pitch, uint32_t depth_count);
++/* A texture on its way to the CPU while the command stream goes on. */
++typedef struct vmsvga3d_dxvk_readback_s VMSVGA3DDxvkReadback;
++
++VMSVGA3DDxvkReadback *vmsvga3d_dxvk_d3d11_readback_begin(
++    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface, uint32_t subresource);
++bool vmsvga3d_dxvk_d3d11_readback_done(VMSVGA3DDxvk *dxvk,
++                                       const VMSVGA3DDxvkReadback *readback);
++const uint8_t *vmsvga3d_dxvk_d3d11_readback_map(
++    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkReadback *readback, uint32_t *row_pitch);
++void vmsvga3d_dxvk_d3d11_readback_end(VMSVGA3DDxvk *dxvk,
++                                      VMSVGA3DDxvkReadback *readback,
++                                      bool mapped);
++/* Marks in the command stream show how far the GPU is.  They are numbered from
++ * one; vmsvga3d_dxvk_d3d11_mark_behind() returns the last one that was set
++ * before "since_us" when the GPU has not reached it yet, else zero. */
++void vmsvga3d_dxvk_d3d11_mark_set(VMSVGA3DDxvk *dxvk, int64_t now_us);
++uint64_t vmsvga3d_dxvk_d3d11_mark_behind(VMSVGA3DDxvk *dxvk,
++                                         int64_t since_us);
++bool vmsvga3d_dxvk_d3d11_mark_done(VMSVGA3DDxvk *dxvk, uint64_t mark);
+ bool vmsvga3d_dxvk_d3d11_readback_subresource_box(
+     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface, uint32_t subresource,
+     const struct vmsvga3d_d3d10_box_s *source_box, void *data,
+@@ -285,35 +307,17 @@
+     void *data, uint32_t bytes_per_pixel, uint32_t row_pitch,
+     uint32_t data_size, void *secondary_data, uint32_t secondary_row_pitch,
+     uint32_t secondary_data_size);
+-bool vmsvga3d_dxvk_d3d11_constant_buffer_define(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t slot, const void *data, uint32_t size);
+ bool vmsvga3d_dxvk_d3d11_constant_buffer_snapshot(
+     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+     uint32_t slot, const void *data, uint32_t copy_size, uint32_t size);
+-bool vmsvga3d_dxvk_d3d11_constant_buffer_update(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t slot, const void *data, uint32_t copy_size, uint32_t size);
+ bool vmsvga3d_dxvk_d3d11_constant_buffer_destroy(
+     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+     uint32_t slot);
+-bool vmsvga3d_dxvk_d3d11_set_constant_buffers(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t start_slot, uint32_t buffer_count);
+ bool vmsvga3d_dxvk_d3d11_context1_acquire(VMSVGA3DDxvk *dxvk);
+-bool vmsvga3d_dxvk_d3d11_constant_buffer_range_set(
+-    VMSVGA3DDxvk *dxvk, uint32_t stage_index, uint32_t slot,
+-    uint32_t first_constant, uint32_t num_constants);
+ bool vmsvga3d_dxvk_d3d11_constant_buffer_mark_pending(
+     VMSVGA3DDxvk *dxvk, uint32_t stage_index, uint32_t slot);
+ bool vmsvga3d_dxvk_d3d11_constant_buffers1_flush(
+     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index);
+-bool vmsvga3d_dxvk_d3d11_constant_buffers1_flush_all(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid);
+-bool vmsvga3d_dxvk_d3d11_set_constant_buffers1(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t start_slot, uint32_t buffer_count,
+-    const uint32_t *first_constants, const uint32_t *constant_counts);
+ bool vmsvga3d_dxvk_d3d11_set_shader_resources(
+     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+     uint32_t start_slot, uint32_t view_count, const uint32_t *view_ids);
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/include/vmware_vga_vgpu11.h b/src/qemu/hw/display/vmsvga3d/include/vmware_vga_vgpu11.h
+--- a/src/qemu/hw/display/vmsvga3d/include/vmware_vga_vgpu11.h	2026-12-22 05:07:58
++++ b/src/qemu/hw/display/vmsvga3d/include/vmware_vga_vgpu11.h	2026-12-23 06:57:44
+@@ -308,10 +308,6 @@
+     const SVGA3dConstantBufferBinding *binding,
+     const uint8_t *surface_data, uint32_t surface_bytes,
+     bool surface_available, bool has_surface_data);
+-VMSVGA3DD3D11Level vmsvga3d_d3d11_constant_buffers_bind_live(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, SVGA3dShaderType type,
+-    uint32_t start_slot, uint32_t buffer_count,
+-    const uint32_t *first_constants, const uint32_t *constant_counts);
+ VMSVGA3DD3D11Level vmsvga3d_d3d11_uav_define_live(
+     VMSVGA3DDxvk *dxvk, uint32_t cid, SVGA3dUAViewId view_id,
+     const SVGACOTableDXUAViewEntry *entry);
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/vmware_vga.c b/src/qemu/hw/display/vmsvga3d/vmware_vga.c
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga.c	2026-12-22 18:36:32
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga.c	2026-12-23 06:57:44
+@@ -496,6 +496,9 @@
+     uint64_t shadow_readback_d3d9_us;
+     uint64_t shadow_readback_d3d11;
+     uint64_t shadow_readback_d3d11_us;
++    uint64_t deferred_readbacks;
++    uint64_t deferred_waits;
++    uint64_t gpu_behind;
+     uint64_t handoff_d3d9_to_shadow;
+     uint64_t handoff_d3d9_to_shadow_us;
+     uint64_t handoff_d3d11_to_shadow;
+@@ -7032,8 +7035,11 @@
+         return;
+     }
+ 
+-    if (!in_cb && vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
+-        s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(1);
++    if (!in_cb) {
++        vmsvga3d_deferred_run(s, NULL, true);
++        if (vmsvga_fifo_has_reg(s, SVGA_FIFO_BUSY)) {
++            s->fifo[SVGA_FIFO_BUSY] = cpu_to_le32(1);
++        }
+     }
+ 
+     while ((len >= 1) && maxloop > 0) {
+@@ -8084,6 +8090,7 @@
+               }
+               len -= command_words + 1;
+               fence_arg = vmsvga_fifo_read(s);
++              vmsvga3d_deferred_run(s, NULL, true);
+               qatomic_set(&s->fence, fence_arg);
+               if (vmsvga_fifo_has_reg(s, SVGA_FIFO_FENCE)) {
+                   s->fifo[SVGA_FIFO_FENCE] = cpu_to_le32(fence_arg);
+@@ -8778,11 +8785,16 @@
+     struct vmsvga_state_s *s = opaque;
+ 
+     rcu_register_thread();
++#ifdef __APPLE__
++    /* Not behind the guest CPUs, and not on the slow cores. */
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
+ 
+     for (;;) {
+         bool do_fifo = false;
+         bool bounce_bql = false;
+         bool fifo_progressed = false;
++        bool gpu_wait;
+         int64_t t0;
+ 
+         qemu_mutex_lock(&s->render_wake_lock);
+@@ -8850,11 +8862,10 @@
+                             bad->context, bad->header.id,
+                             bad->header.ptr.mob.mobid,
+                             bad->header.offset, bad->header.length);
+-                    vmsvga3d_command_buffer_write_status(
++                    vmsvga3d_command_buffer_complete(
+                         s, bad->header_gpa, SVGA_CB_STATUS_CB_HEADER_ERROR,
+-                        bad->header.offset, bad->header.offset);
+-                    vmsvga3d_command_buffer_raise_irq(
+-                        s, SVGA_IRQFLAG_ERROR | SVGA_IRQFLAG_COMMAND_BUFFER);
++                        bad->header.offset, bad->header.offset,
++                        SVGA_IRQFLAG_ERROR | SVGA_IRQFLAG_COMMAND_BUFFER);
+                     s->cb_queue_executed++;
+                     s->perf.cb_executed++;
+                     vmsvga3d_command_buffer_work_free(bad);
+@@ -8908,9 +8919,18 @@
+             }
+         }
+ 
++        /* 3. Hand out textures which the GPU has finished meanwhile.  While
++         * one is on its way the thread stays awake and looks again. */
++        vmsvga3d_deferred_run(s, NULL, false);
++        gpu_wait = s->svga3d != NULL && s->svga3d->deferred != NULL;
++
+         s->perf.rt_us += (uint64_t)(g_get_monotonic_time() - t0);
+ 
+         qemu_mutex_lock(&s->render_wake_lock);
++        if (gpu_wait) {
++            s->render_cb_kick = true;
++            gpu_wait = s->cb_queue_count == 0 && s->render_in_count == 0;
++        }
+         if (bounce_bql) {
+             s->perf.rt_bql_bounces++;
+             qatomic_set(&s->render_needs_bql, true);
+@@ -8938,6 +8958,9 @@
+         qemu_mutex_unlock(&s->render_wake_lock);
+ 
+         qemu_mutex_unlock(&s->render_lock);
++        if (gpu_wait) {
++            g_usleep(50);
++        }
+     }
+ 
+     rcu_unregister_thread();
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/vmware_vga_3d.c b/src/qemu/hw/display/vmsvga3d/vmware_vga_3d.c
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_3d.c	2026-12-22 05:07:58
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_3d.c	2026-12-23 06:57:44
+@@ -236,6 +236,19 @@
+ static uint64_t vmsvga3d_cmd_prof_us[VMSVGA3D_CMD_PROF_SLOTS];
+ static uint64_t vmsvga3d_cmd_prof_n[VMSVGA3D_CMD_PROF_SLOTS];
+ 
++/* The time, or 0 while VMVGA_PROFILE is not 1: a program makes hundreds of
++ * thousands of these commands in a second, and most of them take less time
++ * than reading the clock twice. */
++static int64_t vmsvga3d_profile_time(void)
++{
++    static int enabled = -1;
++
++    if (G_UNLIKELY(enabled < 0)) {
++        enabled = g_strcmp0(g_getenv("VMVGA_PROFILE"), "1") == 0;
++    }
++    return enabled ? g_get_monotonic_time() : 0;
++}
++
+ static void vmsvga3d_cmd_prof_report(void)
+ {
+     int i, k, best;
+@@ -337,6 +350,42 @@
+     uint32_t *gart_ap_pages;
+ } VMSVGA3DMob;
+ 
++/*
++ * What the guest may see only after an earlier texture has arrived in guest
++ * memory: the texture itself, fences in MOBs, and finished command buffers.
++ * The list keeps the order of the command stream.
++ */
++typedef struct vmsvga3d_deferred_s {
++    enum {
++        VMSVGA3D_DEFERRED_READBACK,
++        VMSVGA3D_DEFERRED_FENCE,
++        VMSVGA3D_DEFERRED_COMMAND_BUFFER,
++        VMSVGA3D_DEFERRED_GPU, /* the GPU has to come closer first */
++    } kind;
++    /* Readback and fence. */
++    SVGAMobId mobid;
++    uint32_t offset;
++    /* Readback. */
++    VMSVGA3DDxvkReadback *readback;
++    SVGA3dSurfaceFormat format;
++    uint32_t row_pitch;
++    uint32_t row_bytes;
++    uint32_t row_count;
++    /* Fence. */
++    uint64_t value;
++    uint32_t value_size;
++    /* Command buffer. */
++    uint64_t header_gpa;
++    SVGACBStatus status;
++    uint32_t error_offset;
++    uint32_t processed_offset;
++    uint32_t irq_flags;
++    /* GPU. */
++    uint64_t mark;
++    int64_t until_us;
++    struct vmsvga3d_deferred_s *next;
++} VMSVGA3DDeferred;
++
+ typedef struct vmsvga3d_gb_query_s {
+     uint64_t token;
+     uint32_t cid;
+@@ -785,6 +834,10 @@
+     VMSVGA3DSurface *surfaces[SVGA3D_MAX_SURFACE_IDS];
+     VMSVGA3DGBO otables[SVGA_OTABLE_MAX];
+     GHashTable *mobs;
++    VMSVGA3DDeferred *deferred;
++    VMSVGA3DDeferred *deferred_tail;
++    int64_t gpu_mark_us;
++    uint64_t gpu_mark_draws;
+     VMSVGA3DGBQuery *gb_queries;
+     VMSVGA3DGARTPage *gart_pages;
+     SVGAMobId gart_mobid;
+@@ -1787,9 +1840,29 @@
+     g_free(mob);
+ }
+ 
+-static VMSVGA3DMob *vmsvga3d_mob_get(struct vmsvga_state_s *s,
+-                                     SVGAMobId mobid)
++static void vmsvga3d_deferred_run(struct vmsvga_state_s *s,
++                                  const VMSVGA3DDeferred *last, bool wait);
++static bool vmsvga3d_mob_fence(struct vmsvga_state_s *s, SVGAMobId mobid,
++                               uint32_t offset, const void *value,
++                               uint32_t size);
++
++static VMSVGA3DDeferred *vmsvga3d_deferred_add(struct vmsvga_state_s *s)
+ {
++    struct vmsvga3d_state_s *state = s->svga3d;
++    VMSVGA3DDeferred *entry = g_new0(VMSVGA3DDeferred, 1);
++
++    if (state->deferred == NULL) {
++        state->deferred = entry;
++    } else {
++        state->deferred_tail->next = entry;
++    }
++    state->deferred_tail = entry;
++    return entry;
++}
++
++static VMSVGA3DMob *vmsvga3d_mob_lookup(struct vmsvga_state_s *s,
++                                        SVGAMobId mobid)
++{
+     struct vmsvga3d_state_s *state = s != NULL ? s->svga3d : NULL;
+ 
+     if (state == NULL || state->mobs == NULL || mobid == SVGA3D_INVALID_ID) {
+@@ -1799,6 +1872,30 @@
+     return g_hash_table_lookup(state->mobs, vmsvga3d_mob_key(mobid));
+ }
+ 
++/* Everything that reads or writes the memory of a MOB comes through here, so
++ * what is still on its way into this MOB arrives first. */
++static VMSVGA3DMob *vmsvga3d_mob_get(struct vmsvga_state_s *s,
++                                     SVGAMobId mobid)
++{
++    if (s != NULL && s->svga3d != NULL && s->svga3d->deferred != NULL) {
++        const VMSVGA3DDeferred *entry;
++        const VMSVGA3DDeferred *last = NULL;
++
++        for (entry = s->svga3d->deferred; entry != NULL; entry = entry->next) {
++            if (entry->kind <= VMSVGA3D_DEFERRED_FENCE &&
++                entry->mobid == mobid) {
++                last = entry;
++            }
++        }
++        if (last != NULL) {
++            s->perf.deferred_waits++;
++            vmsvga3d_deferred_run(s, last, true);
++        }
++    }
++
++    return vmsvga3d_mob_lookup(s, mobid);
++}
++
+ static bool vmsvga2d_screen_direct_materialize_mob_shadow_live(
+     struct vmsvga_state_s *s, const char *reason)
+ {
+@@ -1981,6 +2078,7 @@
+         return false;
+     }
+ 
++    (void)vmsvga3d_mob_get(s, mobid); /* what is on its way to the old one */
+     vmsvga3d_gb_query_cancel_mob(s, mobid, "mob-define");
+     g_hash_table_replace(state->mobs, vmsvga3d_mob_key(mobid), mob);
+     VMVGA_TRACE_LOCAL(
+@@ -3472,9 +3570,6 @@
+      * - MoltenVK lifetime & attachment preservation fixes: prevent GPU page
+      *   faults from premature chunk frees / early timeline signals and stop
+      *   MoltenVK from discarding DWM partial-damage render-target contents.
+-     * - DXVK_ASYNC_PIPELINES=1 + DXVK_ASYNC_WAIT_MS=500: prevents cold
+-     *   glyph-atlas draws from being dropped on Chrome/DWM startup while
+-     *   avoiding synchronous multi-second stalls.
+      * - DXVK_MVK_STATIC_VERTEX_STRIDES=0 on vGPU10/11: D3D11 multi-binding
+      *   video shaders (e.g. Chrome ANGLE D3D11) fail compilation with
+      *   VK_ERROR_INITIALIZATION_FAILED when static strides are forced; keep
+@@ -3486,47 +3581,9 @@
+     g_setenv("DXVK_FORCE_DEPTH_LOAD", "1", false);
+     g_setenv("DXVK_FORCE_COLOR_LOAD", "1", false);
+     g_setenv("DXVK_NO_COLOR_STORE_DISCARD", "1", false);
+-    g_setenv("DXVK_ASYNC_PIPELINES", "1", false);
+-    g_setenv("DXVK_ASYNC_WAIT_MS", "500", false);
+     g_setenv("DXVK_CONFIG", "dxvk.numCompilerThreads = 3", false);
+     g_setenv("DXVK_MVK_STATIC_VERTEX_STRIDES",
+              s->vgpu_generation >= VMSVGA_VGPU_10 ? "0" : "1", false);
+-
+-    /*
+-     * MoltenVK's monolithic vkCreatePipelineCache() deserialization scales
+-     * poorly (~1 s/MiB) and holds DXVK's global pipeline cache mutex across
+-     * all compiler workers on the first DWM draw call; an unbounded 13+ MiB
+-     * cache stalls desktop login for 11+ seconds and drops initial Aero draws.
+-     * Auto-rotate oversized caches (default cap 2 MiB; override in KiB via
+-     * VMVGA_PIPELINE_CACHE_MAX_KB, 0 disables).
+-     */
+-    {
+-        const char *cache_path = getenv("DXVK_PIPELINE_CACHE_FILE");
+-        if (cache_path != NULL && cache_path[0] != '\0') {
+-            uint64_t max_kb = 2048;
+-            const char *cap_env = getenv("VMVGA_PIPELINE_CACHE_MAX_KB");
+-            if (cap_env != NULL && cap_env[0] != '\0') {
+-                char *end = NULL;
+-                unsigned long long v = strtoull(cap_env, &end, 10);
+-                if (end != cap_env) {
+-                    max_kb = (uint64_t)v;
+-                }
+-            }
+-            if (max_kb > 0) {
+-                struct stat st;
+-                if (stat(cache_path, &st) == 0 && st.st_size > 0 &&
+-                    (uint64_t)st.st_size > max_kb * 1024ULL) {
+-                    if (unlink(cache_path) == 0) {
+-                        fprintf(stderr,
+-                                "VMVGA: rotated oversized DXVK pipeline cache "
+-                                "%s (%" PRIu64 " KiB > %" PRIu64 " KiB)\n",
+-                                cache_path,
+-                                (uint64_t)st.st_size / 1024ULL, max_kb);
+-                    }
+-                }
+-            }
+-        }
+-    }
+ #endif
+ 
+     s->dxvk = vmsvga3d_dxvk_create(
+@@ -3571,8 +3628,11 @@
+     error_free(local_err);
+ }
+ 
++static void vmsvga3d_deferred_drop(struct vmsvga_state_s *s);
++
+ static void vmsvga3d_renderer_unrealize(struct vmsvga_state_s *s)
+ {
++    vmsvga3d_deferred_drop(s);
+     vmsvga3d_gb_query_cancel_all(s, "renderer-unrealize");
+ 
+     if (s->svga3d != NULL) {
+@@ -3613,6 +3673,7 @@
+         return;
+     }
+ 
++    vmsvga3d_deferred_drop(s);
+     vmsvga3d_gb_query_cancel_all(s, "reset");
+ 
+     /* VirtualBox destroys each legacy context's D3D9 device during reset,
+@@ -12818,6 +12879,179 @@
+     vmsvga_raise_irq_flags(s, flags, "command-buffer");
+ }
+ 
++static void vmsvga3d_deferred_readback_store(struct vmsvga_state_s *s,
++                                             const VMSVGA3DDeferred *entry)
++{
++    VMSVGA3DMob *mob = vmsvga3d_mob_lookup(s, entry->mobid);
++    VMSVGA3DGBOCursor cursor = { 0 };
++    uint32_t pitch = 0;
++    const uint8_t *data = vmsvga3d_dxvk_d3d11_readback_map(
++        s->dxvk, entry->readback, &pitch);
++    bool ok = mob != NULL && data != NULL && pitch >= entry->row_bytes;
++
++    if (ok && pitch == entry->row_pitch && pitch == entry->row_bytes) {
++        ok = vmsvga3d_mob_write(s, mob, entry->offset, data,
++                                pitch * entry->row_count);
++    } else if (ok) {
++        for (uint32_t y = 0; ok && y < entry->row_count; y++) {
++            ok = vmsvga3d_mob_write_cursor(
++                s, mob, &cursor, entry->offset + y * entry->row_pitch,
++                data + (size_t)y * pitch, entry->row_bytes);
++        }
++    }
++    vmsvga3d_dxvk_d3d11_readback_end(s->dxvk, entry->readback, data != NULL);
++    VMVGA_TRACE_LOCAL(VMVGA_TRACE_3D,
++                      "DEFERRED-READBACK mobid=%u offset=0x%08x result=%s",
++                      entry->mobid, entry->offset, ok ? "OK" : "FAIL");
++}
++
++/* Hands out what is ready, in order.  With wait, waits for the GPU until the
++ * entry "last" is done, or all of them when it is NULL. */
++static void vmsvga3d_deferred_run(struct vmsvga_state_s *s,
++                                  const VMSVGA3DDeferred *last, bool wait)
++{
++    struct vmsvga3d_state_s *state = s->svga3d;
++
++    while (state != NULL && state->deferred != NULL) {
++        VMSVGA3DDeferred *entry = state->deferred;
++        bool done = entry == last;
++
++        if (entry->kind == VMSVGA3D_DEFERRED_READBACK) {
++            if (!wait &&
++                !vmsvga3d_dxvk_d3d11_readback_done(s->dxvk, entry->readback)) {
++                return;
++            }
++            vmsvga3d_deferred_readback_store(s, entry);
++        } else if (entry->kind == VMSVGA3D_DEFERRED_FENCE) {
++            (void)vmsvga3d_mob_write(s, vmsvga3d_mob_lookup(s, entry->mobid),
++                                     entry->offset, &entry->value,
++                                     entry->value_size);
++        } else if (entry->kind == VMSVGA3D_DEFERRED_GPU) {
++            if (!wait && g_get_monotonic_time() < entry->until_us &&
++                !vmsvga3d_dxvk_d3d11_mark_done(s->dxvk, entry->mark)) {
++                return;
++            }
++        } else {
++            vmsvga3d_command_buffer_write_status(
++                s, entry->header_gpa, entry->status, entry->error_offset,
++                entry->processed_offset);
++            vmsvga3d_command_buffer_raise_irq(s, entry->irq_flags);
++        }
++
++        state->deferred = entry->next;
++        g_free(entry);
++        if (done) {
++            return;
++        }
++    }
++}
++
++/* After a reset the memory belongs to somebody else: nothing is written. */
++static void vmsvga3d_deferred_drop(struct vmsvga_state_s *s)
++{
++    struct vmsvga3d_state_s *state = s->svga3d;
++
++    while (state != NULL && state->deferred != NULL) {
++        VMSVGA3DDeferred *entry = state->deferred;
++
++        if (entry->kind == VMSVGA3D_DEFERRED_READBACK) {
++            vmsvga3d_dxvk_d3d11_readback_end(s->dxvk, entry->readback, false);
++        }
++        state->deferred = entry->next;
++        g_free(entry);
++    }
++}
++
++/* A fence tells that everything before it is done, also a readback. */
++static bool vmsvga3d_mob_fence(struct vmsvga_state_s *s, SVGAMobId mobid,
++                               uint32_t offset, const void *value,
++                               uint32_t size)
++{
++    VMSVGA3DMob *mob = vmsvga3d_mob_lookup(s, mobid);
++    VMSVGA3DDeferred *entry;
++
++    if (mob == NULL || offset > mob->gbo.size ||
++        size > mob->gbo.size - offset) {
++        return false;
++    }
++    if (s->svga3d->deferred == NULL) {
++        return vmsvga3d_mob_write(s, mob, offset, value, size);
++    }
++
++    entry = vmsvga3d_deferred_add(s);
++    entry->kind = VMSVGA3D_DEFERRED_FENCE;
++    entry->mobid = mobid;
++    entry->offset = offset;
++    memcpy(&entry->value, value, size);
++    entry->value_size = size;
++    return true;
++}
++
++/*
++ * A command buffer is finished for the guest when the device has read it, long
++ * before the GPU has drawn it.  Without a limit Windows believes in an endlessly
++ * fast GPU, and a program that asks much of it soon has seconds of pictures on
++ * the way: the screen shows the past and everything else waits behind them.  So
++ * when the GPU is too far behind, the guest hears of the end of its command
++ * buffers only when the GPU comes closer.  Not for long: Windows resets a
++ * graphics card that does not answer for two seconds, and the GPU also stands
++ * still while Metal compiles a new pipeline.
++ */
++#define VMSVGA3D_GPU_BEHIND_MAX_US 16000
++#define VMSVGA3D_GPU_MARK_EVERY_US 2000
++#define VMSVGA3D_GPU_WAIT_MAX_US 500000
++
++static void vmsvga3d_gpu_behind_check(struct vmsvga_state_s *s)
++{
++    struct vmsvga3d_state_s *state = s->svga3d;
++    VMSVGA3DDeferred *entry;
++    uint64_t mark;
++    int64_t now;
++
++    /* Only the render thread comes back to look how far the GPU is. */
++    if (state == NULL || !s->render_thread_started || bql_locked()) {
++        return;
++    }
++    now = g_get_monotonic_time();
++    if (state->gpu_mark_draws != s->perf.dx_draw_calls &&
++        now - state->gpu_mark_us >= VMSVGA3D_GPU_MARK_EVERY_US) {
++        vmsvga3d_dxvk_d3d11_mark_set(s->dxvk, now);
++        state->gpu_mark_draws = s->perf.dx_draw_calls;
++        state->gpu_mark_us = now;
++    }
++    mark = vmsvga3d_dxvk_d3d11_mark_behind(s->dxvk,
++                                           now - VMSVGA3D_GPU_BEHIND_MAX_US);
++    if (mark != 0) {
++        s->perf.gpu_behind++;
++        entry = vmsvga3d_deferred_add(s);
++        entry->kind = VMSVGA3D_DEFERRED_GPU;
++        entry->mark = mark;
++        entry->until_us = now + VMSVGA3D_GPU_WAIT_MAX_US;
++    }
++}
++
++static void vmsvga3d_command_buffer_complete(
++    struct vmsvga_state_s *s, uint64_t header_gpa, SVGACBStatus status,
++    uint32_t error_offset, uint32_t processed_offset, uint32_t irq_flags)
++{
++    if (s->svga3d != NULL && s->svga3d->deferred != NULL) {
++        VMSVGA3DDeferred *entry = vmsvga3d_deferred_add(s);
++
++        entry->kind = VMSVGA3D_DEFERRED_COMMAND_BUFFER;
++        entry->header_gpa = header_gpa;
++        entry->status = status;
++        entry->error_offset = error_offset;
++        entry->processed_offset = processed_offset;
++        entry->irq_flags = irq_flags;
++        vmsvga3d_deferred_run(s, NULL, false);
++        return;
++    }
++
++    vmsvga3d_command_buffer_write_status(s, header_gpa, status, error_offset,
++                                         processed_offset);
++    vmsvga3d_command_buffer_raise_irq(s, irq_flags);
++}
++
+ static void vmsvga3d_command_buffer_work_free(
+     struct vmsvga_command_buffer_work_s *work)
+ {
+@@ -13277,9 +13511,8 @@
+                 (unsigned)status, work->context, work->header.id,
+                 work->header.ptr.mob.mobid, processed, work->header.length,
+                 bql_locked() ? 1 : 0);
+-        vmsvga3d_command_buffer_write_status(
+-            s, work->header_gpa, status, processed, processed);
+-        vmsvga3d_command_buffer_raise_irq(s, irq_flags);
++        vmsvga3d_command_buffer_complete(
++            s, work->header_gpa, status, processed, processed, irq_flags);
+         s->cb_queue_executed++;
+         s->perf.cb_executed++;
+         vmsvga3d_command_buffer_work_free(work);
+@@ -13344,9 +13577,11 @@
+         irq_flags |= SVGA_IRQFLAG_ERROR;
+     }
+ 
+-    vmsvga3d_command_buffer_write_status(
++    vmsvga3d_gpu_behind_check(s);
++    vmsvga3d_command_buffer_complete(
+         s, work->header_gpa, status,
+-        status == SVGA_CB_STATUS_COMMAND_ERROR ? processed : 0, processed);
++        status == SVGA_CB_STATUS_COMMAND_ERROR ? processed : 0, processed,
++        irq_flags);
+     VMVGA_TRACE_LOCAL(
+         VMVGA_TRACE_3D,
+         "CB-COMPLETE kind=%s header=0x%016" PRIx64
+@@ -13357,7 +13592,6 @@
+         work->context, work->header.id, (unsigned)status, processed,
+         status == SVGA_CB_STATUS_COMMAND_ERROR ? processed : 0,
+         irq_flags, work->sequence, s->cb_queue_count);
+-    vmsvga3d_command_buffer_raise_irq(s, irq_flags);
+     s->cb_queue_executed++;
+     s->perf.cb_executed++;
+     vmsvga3d_command_buffer_work_free(work);
+@@ -13444,6 +13678,7 @@
+         drained++;
+         vmsvga3d_command_buffer_execute_work(s, work);
+     }
++    vmsvga3d_deferred_run(s, NULL, true);
+     s->cb_bh_running = false;
+     if (drained != 0) {
+         s->cb_queue_drains++;
+@@ -13476,6 +13711,12 @@
+         vmsvga_render_splice_incoming_cbs(s);
+     }
+ 
++    if (publish_preempted) {
++        vmsvga3d_deferred_run(s, NULL, true);
++    } else {
++        vmsvga3d_deferred_drop(s);
++    }
++
+     while (s->cb_queue_count != 0) {
+         struct vmsvga_command_buffer_work_s *work =
+             vmsvga3d_command_buffer_pop(s);
+@@ -13851,6 +14092,7 @@
+                 header.length - header.offset)) {
+             vmsvga_render_lock_quiesce(s);
+             vmsvga_render_splice_incoming_cbs(s);
++            vmsvga3d_deferred_run(s, NULL, true);
+             dev_quiesced = true;
+         }
+         status = vmsvga3d_device_command_buffer_process(
+@@ -20285,7 +20527,6 @@
+                                              uint32_t fifo_start)
+ {
+     SVGA3dCmdGBMobFence *body;
+-    VMSVGA3DMob *mob;
+     void *payload;
+     uint32_t size;
+     bool ok = false;
+@@ -20312,10 +20553,8 @@
+             vmsvga3d_d3d9_process_pending_gb_queries(s, "GB_MOB_FENCE");
+         }
+ 
+-        mob = vmsvga3d_mob_get(s, body->mobId);
+-        ok = mob != NULL &&
+-             vmsvga3d_mob_write(s, mob, body->mobOffset,
+-                                &value, sizeof(value));
++        ok = vmsvga3d_mob_fence(s, body->mobId, body->mobOffset, &value,
++                                sizeof(value));
+ 
+         VMVGA_TRACE_LOCAL(
+             VMVGA_TRACE_3D,
+@@ -21515,27 +21754,19 @@
+         cmd != SVGA_3D_CMD_HINT_ZERO_SURFACE) {
+         s->svga3d->surface_write_epoch++;
+     }
+-    if (info->handler != NULL) {
+-        int64_t t0 = g_get_monotonic_time();
+-        bool r = info->handler(s, cmd, len, fifo_start);
+-        uint32_t slot = cmd >= SVGA_3D_CMD_LEGACY_BASE &&
+-                        cmd < SVGA_3D_CMD_LEGACY_BASE + VMSVGA3D_CMD_PROF_SLOTS ?
+-                        cmd - SVGA_3D_CMD_LEGACY_BASE : VMSVGA3D_CMD_PROF_SLOTS - 1;
++    if (info->handler != NULL || vmsvga3d_is_dx_command(cmd)) {
++        int64_t start_us = vmsvga3d_profile_time();
++        bool r = info->handler != NULL ?
++            info->handler(s, cmd, len, fifo_start) :
++            vmsvga3d_fifo_dx_command(s, dx_context, cmd, len, fifo_start);
+ 
+-        vmsvga3d_cmd_prof_us[slot] += (uint64_t)(g_get_monotonic_time() - t0);
+-        vmsvga3d_cmd_prof_n[slot]++;
+-        return r;
+-    }
++        if (start_us != 0) {
++            uint32_t slot = MIN(cmd - SVGA_3D_CMD_LEGACY_BASE,
++                                VMSVGA3D_CMD_PROF_SLOTS - 1u);
+ 
+-    if (vmsvga3d_is_dx_command(cmd)) {
+-        int64_t t0 = g_get_monotonic_time();
+-        bool r = vmsvga3d_fifo_dx_command(s, dx_context, cmd, len, fifo_start);
+-        uint32_t slot = cmd >= SVGA_3D_CMD_LEGACY_BASE &&
+-                        cmd < SVGA_3D_CMD_LEGACY_BASE + VMSVGA3D_CMD_PROF_SLOTS ?
+-                        cmd - SVGA_3D_CMD_LEGACY_BASE : VMSVGA3D_CMD_PROF_SLOTS - 1;
+-
+-        vmsvga3d_cmd_prof_us[slot] += (uint64_t)(g_get_monotonic_time() - t0);
+-        vmsvga3d_cmd_prof_n[slot]++;
++            vmsvga3d_cmd_prof_us[slot] += vmsvga3d_profile_time() - start_us;
++            vmsvga3d_cmd_prof_n[slot]++;
++        }
+         return r;
+     }
+ 
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/vmware_vga_dxvk.c b/src/qemu/hw/display/vmsvga3d/vmware_vga_dxvk.c
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_dxvk.c	2026-12-22 05:07:58
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_dxvk.c	2026-12-23 06:57:44
+@@ -53,6 +53,7 @@
+ typedef struct vmsvga3d_dxvk_stream_output_s VMSVGA3DDxvkStreamOutput;
+ typedef struct vmsvga3d_dxvk_input_layout_s VMSVGA3DDxvkInputLayout;
+ typedef struct vmsvga3d_dxvk_constant_buffer_s VMSVGA3DDxvkConstantBuffer;
++typedef struct vmsvga3d_dxvk_constant_chunk_s VMSVGA3DDxvkConstantChunk;
+ typedef struct vmsvga3d_dxvk_view_s VMSVGA3DDxvkView;
+ 
+ struct vmsvga3d_dxvk_perf_s {
+@@ -88,6 +89,13 @@
+     VMSVGA3DD3D9VertexElement elements[SVGA3D_MAX_VERTEX_ARRAYS + 1];
+ } VMSVGA3DDxvkD3D9VertexDeclarationKey;
+ 
++#define VMSVGA3D_DXVK_GPU_MARKS 64u
++
++typedef struct {
++    void *query;
++    int64_t time_us;
++} VMSVGA3DDxvkGpuMark;
++
+ struct vmsvga3d_dxvk_s {
+     VMSVGA3DDxvkWsi *wsi;
+     void *d3d9_library;
+@@ -193,6 +201,10 @@
+     bool d3d11_video_probed;
+     VMSVGA3DDxvkQuery *d3d11_queries;
+     uint32_t d3d11_pending_query_count;
++    VMSVGA3DDxvkReadback *d3d11_readbacks;
++    VMSVGA3DDxvkGpuMark d3d11_marks[VMSVGA3D_DXVK_GPU_MARKS];
++    uint64_t d3d11_marks_set;
++    uint64_t d3d11_marks_done;
+     VMSVGA3DDxvkState *d3d11_states;
+     VMSVGA3DDxvkShader *d3d11_shaders;
+     VMSVGA3DDxvkShaderBucket *d3d11_shader_map;
+@@ -202,16 +214,11 @@
+     uint64_t d3d11_shader_definition_serial;
+     VMSVGA3DDxvkStreamOutput *d3d11_stream_outputs;
+     VMSVGA3DDxvkInputLayout *d3d11_input_layouts;
+-    VMSVGA3DDxvkConstantBuffer *d3d11_constant_buffers;
++    /* One list of guest contexts for each slot. */
++    VMSVGA3DDxvkConstantBuffer *d3d11_constant_buffers[SVGA3D_NUM_SHADERTYPE]
++                                                      [SVGA3D_DX_MAX_CONSTBUFFERS];
++    VMSVGA3DDxvkConstantChunk *d3d11_constant_chunks; /* the first one fills */
+     VMSVGA3DDxvkView *d3d11_views;
+-    void *d3d11_bound_constant_buffers[SVGA3D_NUM_SHADERTYPE]
+-                                        [SVGA3D_DX_MAX_CONSTBUFFERS];
+-    bool d3d11_bound_constant_buffer_valid[SVGA3D_NUM_SHADERTYPE]
+-                                             [SVGA3D_DX_MAX_CONSTBUFFERS];
+-    uint32_t d3d11_bound_constant_buffer_first_constant[SVGA3D_NUM_SHADERTYPE]
+-                                                       [SVGA3D_DX_MAX_CONSTBUFFERS];
+-    uint32_t d3d11_bound_constant_buffer_num_constants[SVGA3D_NUM_SHADERTYPE]
+-                                                     [SVGA3D_DX_MAX_CONSTBUFFERS];
+     uint32_t d3d11_constant_buffer_start_slot[SVGA3D_NUM_SHADERTYPE];
+     uint32_t d3d11_constant_buffer_num_buffers[SVGA3D_NUM_SHADERTYPE];
+     void *d3d11_bound_vertex_buffers[SVGA3D_DX_MAX_VERTEXBUFFERS];
+@@ -411,11 +418,24 @@
+     VMSVGA3DDxvkInputLayout *next;
+ };
+ 
++/* The constants of the guest are copied into slices of a few large dynamic
++ * buffers.  Windows sets a constant buffer for nearly each draw, and a D3D11
++ * buffer object for each of them costs more than the draw itself. */
++#define VMSVGA3D_DXVK_CONSTANT_CHUNK_SIZE (256u * 1024u)
++
++struct vmsvga3d_dxvk_constant_chunk_s {
++    void *buffer;
++    uint8_t *data;   /* DXVK keeps this address until the next discard */
++    uint32_t used;
++    uint32_t slices; /* slots of guest contexts that still point into it */
++    VMSVGA3DDxvkConstantChunk *next;
++};
++
+ struct vmsvga3d_dxvk_constant_buffer_s {
+     uint32_t cid;
+-    uint32_t stage_index;
+-    uint32_t slot;
+-    void *buffer;
++    VMSVGA3DDxvkConstantChunk *chunk;
++    uint32_t first_constant;
++    uint32_t num_constants;
+     VMSVGA3DDxvkConstantBuffer *next;
+ };
+ 
+@@ -741,13 +761,11 @@
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_DRAW 13u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_MAP 14u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_UNMAP 15u
+-#define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_PS_SET_CONSTANT_BUFFERS 16u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_IA_SET_INPUT_LAYOUT 17u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_IA_SET_VERTEX_BUFFERS 18u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_IA_SET_INDEX_BUFFER 19u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_DRAW_INDEXED_INSTANCED 20u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_DRAW_INSTANCED 21u
+-#define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_GS_SET_CONSTANT_BUFFERS 22u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_GS_SET_SHADER 23u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_IA_SET_PRIMITIVE_TOPOLOGY 24u
+ #define VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_VS_SET_SHADER_RESOURCES 25u
+@@ -2683,14 +2701,6 @@
+     dxvk->d3d11_bound_scissor_rect_count = 0;
+     dxvk->d3d11_bound_scissor_rects_valid = false;
+ 
+-    memset(dxvk->d3d11_bound_constant_buffers, 0,
+-           sizeof(dxvk->d3d11_bound_constant_buffers));
+-    memset(dxvk->d3d11_bound_constant_buffer_valid, 0,
+-           sizeof(dxvk->d3d11_bound_constant_buffer_valid));
+-    memset(dxvk->d3d11_bound_constant_buffer_first_constant, 0,
+-           sizeof(dxvk->d3d11_bound_constant_buffer_first_constant));
+-    memset(dxvk->d3d11_bound_constant_buffer_num_constants, 0,
+-           sizeof(dxvk->d3d11_bound_constant_buffer_num_constants));
+     memset(dxvk->d3d11_constant_buffer_start_slot, 0,
+            sizeof(dxvk->d3d11_constant_buffer_start_slot));
+     memset(dxvk->d3d11_constant_buffer_num_buffers, 0,
+@@ -2774,17 +2784,27 @@
+         g_free(state);
+     }
+ 
+-    while (dxvk->d3d11_constant_buffers != NULL) {
+-        VMSVGA3DDxvkConstantBuffer *buffer = dxvk->d3d11_constant_buffers;
++    for (uint32_t slot = 0;
++         slot < SVGA3D_NUM_SHADERTYPE * SVGA3D_DX_MAX_CONSTBUFFERS; slot++) {
++        VMSVGA3DDxvkConstantBuffer **head =
++            &dxvk->d3d11_constant_buffers[0][0] + slot;
+ 
+-        dxvk->d3d11_constant_buffers = buffer->next;
+-        if (buffer->buffer != NULL) {
+-            vmsvga3d_dxvk_release(buffer->buffer,
+-                                  VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
++        while (*head != NULL) {
++            VMSVGA3DDxvkConstantBuffer *buffer = *head;
++
++            *head = buffer->next;
++            g_free(buffer);
+         }
+-        g_free(buffer);
+     }
+ 
++    while (dxvk->d3d11_constant_chunks != NULL) {
++        VMSVGA3DDxvkConstantChunk *chunk = dxvk->d3d11_constant_chunks;
++
++        dxvk->d3d11_constant_chunks = chunk->next;
++        vmsvga3d_dxvk_release(chunk->buffer, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
++        g_free(chunk);
++    }
++
+     while (dxvk->d3d11_views != NULL) {
+         VMSVGA3DDxvkView *view = dxvk->d3d11_views;
+ 
+@@ -2889,28 +2909,18 @@
+ 
+ #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+     VMSVGA3DDxvkD3D11Flush flush = NULL;
+-    uint32_t stage;
+     uint32_t slot;
+ 
+     reset_d3d11_state = reset_d3d11_state ||
+                         dxvk->d3d11_queries != NULL ||
+                         dxvk->d3d11_states != NULL ||
+-                        dxvk->d3d11_constant_buffers != NULL ||
++                        dxvk->d3d11_constant_chunks != NULL ||
+                         dxvk->d3d11_views != NULL ||
+                         dxvk->d3d11_stream_outputs != NULL ||
+                         dxvk->d3d11_input_layouts != NULL ||
+                         dxvk->d3d11_shaders != NULL ||
+                         dxvk->d3d11_bound_index_buffer_valid;
+ 
+-    for (stage = 0;
+-         !reset_d3d11_state && stage < SVGA3D_NUM_SHADERTYPE; stage++) {
+-        for (slot = 0; slot < SVGA3D_DX_MAX_CONSTBUFFERS; slot++) {
+-            if (dxvk->d3d11_bound_constant_buffer_valid[stage][slot]) {
+-                reset_d3d11_state = true;
+-                break;
+-            }
+-        }
+-    }
+     for (slot = 0;
+          !reset_d3d11_state && slot < SVGA3D_DX_MAX_VERTEXBUFFERS; slot++) {
+         if (dxvk->d3d11_bound_vertex_buffer_valid[slot]) {
+@@ -2951,6 +2961,10 @@
+ static inline void vmsvga3d_shader_cache_flush(void) {}
+ #endif
+ 
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++static void vmsvga3d_dxvk_d3d11_readbacks_release(VMSVGA3DDxvk *dxvk);
++#endif
++
+ void vmsvga3d_dxvk_destroy(VMSVGA3DDxvk *dxvk)
+ {
+     if (dxvk == NULL) {
+@@ -2961,6 +2975,7 @@
+     dxvk->ready = false;
+ 
+     vmsvga3d_dxvk_guest_objects_purge(dxvk);
++    vmsvga3d_dxvk_d3d11_readbacks_release(dxvk);
+     {
+         void **objects[] = {
+             &dxvk->d3d11_blit_constant_buffer,
+@@ -5417,186 +5432,138 @@
+ #endif
+ }
+ 
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+ static VMSVGA3DDxvkConstantBuffer *
+ vmsvga3d_dxvk_d3d11_constant_buffer_find(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t slot, VMSVGA3DDxvkConstantBuffer ***link_out)
++    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index, uint32_t slot,
++    VMSVGA3DDxvkConstantBuffer ***link_out)
+ {
+-    VMSVGA3DDxvkConstantBuffer **link;
++    VMSVGA3DDxvkConstantBuffer **link =
++        &dxvk->d3d11_constant_buffers[stage_index][slot];
+ 
+-    if (dxvk == NULL) {
+-        return NULL;
++    while (*link != NULL && (*link)->cid != cid) {
++        link = &(*link)->next;
+     }
+-
+-    for (link = &dxvk->d3d11_constant_buffers; *link != NULL;
+-         link = &(*link)->next) {
+-        VMSVGA3DDxvkConstantBuffer *buffer = *link;
+-
+-        if (buffer->cid == cid && buffer->stage_index == stage_index &&
+-            buffer->slot == slot) {
+-            if (link_out != NULL) {
+-                *link_out = link;
+-            }
+-            return buffer;
+-        }
+-    }
+-
+     if (link_out != NULL) {
+         *link_out = link;
+     }
+-
+-    return NULL;
++    return *link;
+ }
+ 
+-bool vmsvga3d_dxvk_d3d11_constant_buffer_define(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t slot, const void *data, uint32_t size)
++/* Puts a chunk with room for SIZE bytes first in the list. */
++static VMSVGA3DDxvkConstantChunk *
++vmsvga3d_dxvk_d3d11_constant_chunk(VMSVGA3DDxvk *dxvk, uint32_t size)
+ {
+-#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+-    VMSVGA3DDxvkD3D11CreateBuffer create_buffer = NULL;
+     VMSVGA3DDxvkD3D11BufferDesc desc = {
+-        .byte_width = size,
+-        .usage = VMSVGA3D_DXVK_D3D11_USAGE_DEFAULT,
++        .byte_width = VMSVGA3D_DXVK_CONSTANT_CHUNK_SIZE,
++        .usage = VMSVGA3D_DXVK_D3D11_USAGE_DYNAMIC,
+         .bind_flags = VMSVGA3D_DXVK_D3D11_BIND_CONSTANT_BUFFER,
+-        .cpu_access_flags = 0,
+-        .misc_flags = 0,
+-        .structure_byte_stride = 0,
++        .cpu_access_flags = VMSVGA3D_DXVK_D3D11_CPU_ACCESS_WRITE,
+     };
+-    VMSVGA3DDxvkSubresourceData initial_data = {
+-        .data = data,
+-        .row_pitch = size,
+-        .slice_pitch = size,
+-    };
+-    VMSVGA3DDxvkConstantBuffer **link = NULL;
+-    VMSVGA3DDxvkConstantBuffer *old_buffer;
+-    VMSVGA3DDxvkConstantBuffer *new_buffer;
+-    void *buffer = NULL;
+-    int32_t result;
++    VMSVGA3DDxvkD3D11MappedSubresource mapped = { 0 };
++    VMSVGA3DDxvkConstantChunk **link = &dxvk->d3d11_constant_chunks;
++    VMSVGA3DDxvkConstantChunk *chunk = *link;
++    VMSVGA3DDxvkD3D11CreateBuffer create_buffer = NULL;
++    VMSVGA3DDxvkD3D11Map map = NULL;
++    VMSVGA3DDxvkD3D11Unmap unmap = NULL;
+ 
++    if (chunk != NULL &&
++        size <= VMSVGA3D_DXVK_CONSTANT_CHUNK_SIZE - chunk->used) {
++        return chunk;
++    }
++
+     if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_device == NULL ||
+-        stage_index >= SVGA3D_NUM_SHADERTYPE ||
+-        slot >= SVGA3D_DX_MAX_CONSTBUFFERS || size == 0 ||
++        dxvk->d3d11_context == NULL ||
+         !vmsvga3d_dxvk_get_method(
+             dxvk->d3d11_device, VMSVGA3D_DXVK_ID3D11DEVICE_CREATE_BUFFER,
+-            &create_buffer, sizeof(create_buffer))) {
+-        return false;
++            &create_buffer, sizeof(create_buffer)) ||
++        !vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_context, VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_MAP,
++            &map, sizeof(map)) ||
++        !vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_context, VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_UNMAP,
++            &unmap, sizeof(unmap))) {
++        return NULL;
+     }
+ 
+-    result = create_buffer(dxvk->d3d11_device, &desc,
+-                           data != NULL ? &initial_data : NULL, &buffer);
+-
+-    if (!vmsvga3d_dxvk_succeeded(result) || buffer == NULL) {
+-        return false;
++    /* Draws that wait for the GPU keep the old memory: a discard gives the
++     * buffer new memory.  Only slots that may be bound again must be gone. */
++    while (*link != NULL && (*link)->slices != 0) {
++        link = &(*link)->next;
+     }
+-
+-    new_buffer = g_try_new0(VMSVGA3DDxvkConstantBuffer, 1);
+-    if (new_buffer == NULL) {
+-        vmsvga3d_dxvk_release(buffer, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+-        return false;
+-    }
+-
+-    new_buffer->cid = cid;
+-    new_buffer->stage_index = stage_index;
+-    new_buffer->slot = slot;
+-    new_buffer->buffer = buffer;
+-
+-    old_buffer = vmsvga3d_dxvk_d3d11_constant_buffer_find(
+-        dxvk, cid, stage_index, slot, &link);
+-
+-    if (old_buffer != NULL) {
+-        new_buffer->next = old_buffer->next;
+-        *link = new_buffer;
+-        if (old_buffer->buffer != NULL) {
+-            vmsvga3d_dxvk_release(old_buffer->buffer,
+-                                  VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+-        }
+-        g_free(old_buffer);
++    chunk = *link;
++    if (chunk != NULL) {
++        *link = chunk->next;
+     } else {
+-        new_buffer->next = dxvk->d3d11_constant_buffers;
+-        dxvk->d3d11_constant_buffers = new_buffer;
++        chunk = g_new0(VMSVGA3DDxvkConstantChunk, 1);
++        if (!vmsvga3d_dxvk_succeeded(create_buffer(
++                dxvk->d3d11_device, &desc, NULL, &chunk->buffer)) ||
++            chunk->buffer == NULL) {
++            g_free(chunk);
++            return NULL;
++        }
+     }
+ 
+-    return vmsvga3d_dxvk_d3d11_constant_buffer_range_set(
+-        dxvk, stage_index, slot, 0, size / 16u);
+-#else
+-    (void)dxvk;
+-    (void)cid;
+-    (void)stage_index;
+-    (void)slot;
+-    (void)data;
+-    (void)size;
+-    return false;
+-#endif
++    chunk->next = dxvk->d3d11_constant_chunks;
++    dxvk->d3d11_constant_chunks = chunk;
++    chunk->used = VMSVGA3D_DXVK_CONSTANT_CHUNK_SIZE;
++    if (!vmsvga3d_dxvk_succeeded(
++            map(dxvk->d3d11_context, chunk->buffer, 0,
++                VMSVGA3D_DXVK_D3D11_MAP_WRITE_DISCARD, 0, &mapped)) ||
++        mapped.data == NULL) {
++        return NULL;
++    }
++    unmap(dxvk->d3d11_context, chunk->buffer, 0);
++    chunk->data = mapped.data;
++    chunk->used = 0;
++    return chunk;
+ }
++#endif
+ 
+ bool vmsvga3d_dxvk_d3d11_constant_buffer_snapshot(
+     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+     uint32_t slot, const void *data, uint32_t copy_size, uint32_t size)
+ {
+-    uint8_t *upload;
+-    bool success;
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    VMSVGA3DDxvkConstantBuffer **link;
++    VMSVGA3DDxvkConstantBuffer *buffer;
++    VMSVGA3DDxvkConstantChunk *chunk;
+ 
++    /* A slice starts and ends at 16 constants, as SetConstantBuffers1 wants. */
+     if (dxvk == NULL || stage_index >= SVGA3D_NUM_SHADERTYPE ||
+         slot >= SVGA3D_DX_MAX_CONSTBUFFERS || size == 0 ||
++        size % 256u != 0 || size > VMSVGA3D_DXVK_CONSTANT_CHUNK_SIZE ||
+         copy_size > size || (copy_size != 0 && data == NULL)) {
+         return false;
+     }
+ 
+-    upload = g_try_malloc0(size);
+-    if (upload == NULL) {
++    chunk = vmsvga3d_dxvk_d3d11_constant_chunk(dxvk, size);
++    if (chunk == NULL) {
+         return false;
+     }
+ 
+-    if (copy_size != 0) {
+-        memcpy(upload, data, copy_size);
+-    }
+-
+-    success = vmsvga3d_dxvk_d3d11_constant_buffer_define(
+-        dxvk, cid, stage_index, slot, upload, size);
+-    g_free(upload);
+-
+-    return success;
+-}
+-
+-bool vmsvga3d_dxvk_d3d11_constant_buffer_update(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t slot, const void *data, uint32_t copy_size, uint32_t size)
+-{
+-#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+-    VMSVGA3DDxvkD3D11UpdateSubresource update = NULL;
+-    VMSVGA3DDxvkConstantBuffer *buffer;
+-    uint8_t *upload;
+-
+-    if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL ||
+-        stage_index >= SVGA3D_NUM_SHADERTYPE ||
+-        slot >= SVGA3D_DX_MAX_CONSTBUFFERS || size == 0 ||
+-        copy_size > size || (copy_size != 0 && data == NULL)) {
+-        return false;
+-    }
+-
+     buffer = vmsvga3d_dxvk_d3d11_constant_buffer_find(
+-        dxvk, cid, stage_index, slot, NULL);
+-    if (buffer == NULL || buffer->buffer == NULL ||
+-        !vmsvga3d_dxvk_get_method(
+-            dxvk->d3d11_context,
+-            VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_UPDATE_SUBRESOURCE,
+-            &update, sizeof(update))) {
+-        return false;
++        dxvk, cid, stage_index, slot, &link);
++    if (buffer == NULL) {
++        buffer = g_new0(VMSVGA3DDxvkConstantBuffer, 1);
++        buffer->cid = cid;
++        *link = buffer;
++    } else {
++        buffer->chunk->slices--;
+     }
+ 
+-    upload = g_try_malloc0(size);
+-    if (upload == NULL) {
+-        return false;
+-    }
+-
+     if (copy_size != 0) {
+-        memcpy(upload, data, copy_size);
++        memcpy(chunk->data + chunk->used, data, copy_size);
+     }
++    memset(chunk->data + chunk->used + copy_size, 0, size - copy_size);
++    buffer->chunk = chunk;
++    buffer->first_constant = chunk->used / 16u;
++    buffer->num_constants = size / 16u;
++    chunk->used += size;
++    chunk->slices++;
+ 
+-    update(dxvk->d3d11_context, buffer->buffer, 0, NULL, upload, size, size);
+-    g_free(upload);
+-
+-    return true;
++    return vmsvga3d_dxvk_d3d11_constant_buffer_mark_pending(
++        dxvk, stage_index, slot);
+ #else
+     (void)dxvk;
+     (void)cid;
+@@ -5613,7 +5580,8 @@
+     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+     uint32_t slot)
+ {
+-    VMSVGA3DDxvkConstantBuffer **link = NULL;
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    VMSVGA3DDxvkConstantBuffer **link;
+     VMSVGA3DDxvkConstantBuffer *buffer;
+ 
+     if (dxvk == NULL || stage_index >= SVGA3D_NUM_SHADERTYPE ||
+@@ -5627,17 +5595,19 @@
+         return true;
+     }
+ 
+-#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+-    if (buffer->buffer != NULL) {
+-        vmsvga3d_dxvk_release(buffer->buffer,
+-                              VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+-    }
+-#endif
++    buffer->chunk->slices--;
+     *link = buffer->next;
+     g_free(buffer);
+ 
+-    return vmsvga3d_dxvk_d3d11_constant_buffer_range_set(
+-        dxvk, stage_index, slot, 0, 0);
++    return vmsvga3d_dxvk_d3d11_constant_buffer_mark_pending(
++        dxvk, stage_index, slot);
++#else
++    (void)dxvk;
++    (void)cid;
++    (void)stage_index;
++    (void)slot;
++    return false;
++#endif
+ }
+ 
+ bool vmsvga3d_dxvk_d3d11_set_shader_resources(
+@@ -5736,77 +5706,6 @@
+ #endif
+ }
+ 
+-bool vmsvga3d_dxvk_d3d11_set_constant_buffers(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t start_slot, uint32_t buffer_count)
+-{
+-#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+-    VMSVGA3DDxvkD3D11SetConstantBuffers set_buffers = NULL;
+-    void *buffers[SVGA3D_DX_MAX_CONSTBUFFERS] = { NULL };
+-    uint32_t method;
+-    uint32_t i;
+-
+-    if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context == NULL ||
+-        stage_index >= SVGA3D_NUM_SHADERTYPE_DX10 ||
+-        start_slot > SVGA3D_DX_MAX_CONSTBUFFERS ||
+-        buffer_count > SVGA3D_DX_MAX_CONSTBUFFERS - start_slot) {
+-        return false;
+-    }
+-
+-    switch (stage_index) {
+-    case 0:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_VS_SET_CONSTANT_BUFFERS;
+-        break;
+-    case 1:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_PS_SET_CONSTANT_BUFFERS;
+-        break;
+-    case 2:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_GS_SET_CONSTANT_BUFFERS;
+-        break;
+-    default:
+-        return false;
+-    }
+-
+-    for (i = 0; i < buffer_count; i++) {
+-        VMSVGA3DDxvkConstantBuffer *buffer =
+-            vmsvga3d_dxvk_d3d11_constant_buffer_find(
+-                dxvk, cid, stage_index, start_slot + i, NULL);
+-
+-        if (buffer != NULL) {
+-            if (buffer->buffer == NULL) {
+-                return false;
+-            }
+-            buffers[i] = buffer->buffer;
+-        }
+-    }
+-
+-    if (buffer_count != 0) {
+-        if (!vmsvga3d_dxvk_get_method(
+-                dxvk->d3d11_context, method,
+-                &set_buffers, sizeof(set_buffers))) {
+-            return false;
+-        }
+-        set_buffers(dxvk->d3d11_context, start_slot, buffer_count, buffers);
+-    }
+-
+-    for (i = 0; i < buffer_count; i++) {
+-        dxvk->d3d11_bound_constant_buffers[stage_index][start_slot + i] =
+-            buffers[i];
+-        dxvk->d3d11_bound_constant_buffer_valid[stage_index][start_slot + i] =
+-            true;
+-    }
+-
+-    return true;
+-#else
+-    (void)dxvk;
+-    (void)cid;
+-    (void)stage_index;
+-    (void)start_slot;
+-    (void)buffer_count;
+-    return false;
+-#endif
+-}
+-
+ bool vmsvga3d_dxvk_d3d11_constant_buffer_mark_pending(
+     VMSVGA3DDxvk *dxvk, uint32_t stage_index, uint32_t slot)
+ {
+@@ -5839,47 +5738,36 @@
+     return true;
+ }
+ 
+-bool vmsvga3d_dxvk_d3d11_constant_buffer_range_set(
+-    VMSVGA3DDxvk *dxvk, uint32_t stage_index, uint32_t slot,
+-    uint32_t first_constant, uint32_t num_constants)
+-{
+-    if (dxvk == NULL || stage_index >= SVGA3D_NUM_SHADERTYPE ||
+-        slot >= SVGA3D_DX_MAX_CONSTBUFFERS) {
+-        return false;
+-    }
+-
+-    dxvk->d3d11_bound_constant_buffer_first_constant[stage_index][slot] =
+-        first_constant;
+-    dxvk->d3d11_bound_constant_buffer_num_constants[stage_index][slot] =
+-        num_constants;
+-
+-    return vmsvga3d_dxvk_d3d11_constant_buffer_mark_pending(
+-        dxvk, stage_index, slot);
+-}
+-
+ bool vmsvga3d_dxvk_d3d11_constant_buffers1_flush(
+     VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index)
+ {
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    static const uint32_t methods[] = {
++        VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_VS_SET_CONSTANT_BUFFERS1,
++        VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_PS_SET_CONSTANT_BUFFERS1,
++        VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_GS_SET_CONSTANT_BUFFERS1,
++        VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_HS_SET_CONSTANT_BUFFERS1,
++        VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_DS_SET_CONSTANT_BUFFERS1,
++        VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_CS_SET_CONSTANT_BUFFERS1,
++    };
++    VMSVGA3DDxvkD3D11SetConstantBuffers1 set_buffers = NULL;
++    void *buffers[SVGA3D_DX_MAX_CONSTBUFFERS] = { NULL };
++    uint32_t first_constants[SVGA3D_DX_MAX_CONSTBUFFERS] = { 0 };
++    uint32_t constant_counts[SVGA3D_DX_MAX_CONSTBUFFERS] = { 0 };
+     uint32_t start_slot;
+     uint32_t buffer_count;
++    uint32_t i;
+ 
+-    if (dxvk == NULL || stage_index >= SVGA3D_NUM_SHADERTYPE) {
++    if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context1 == NULL ||
++        stage_index >= G_N_ELEMENTS(methods)) {
+         return false;
+     }
+ 
+     start_slot = dxvk->d3d11_constant_buffer_start_slot[stage_index];
+     buffer_count = dxvk->d3d11_constant_buffer_num_buffers[stage_index];
+-    if (buffer_count == 0) {
+-        return true;
+-    }
+ 
+-    if (start_slot >= SVGA3D_DX_MAX_CONSTBUFFERS ||
+-        buffer_count > SVGA3D_DX_MAX_CONSTBUFFERS - start_slot) {
+-        return false;
+-    }
+-
+-    /* SVGA shadows 16 slots; D3D11 exposes only 14.  Keep slots 14-15 in
+-     * metadata, but never pass them to SetConstantBuffers1.
++    /* SVGA shadows 16 slots; D3D11 exposes only 14.  Slots 14-15 stay in the
++     * lists, but never reach SetConstantBuffers1.
+      */
+     if (start_slot >= 14u) {
+         buffer_count = 0;
+@@ -5887,119 +5775,35 @@
+         buffer_count = 14u - start_slot;
+     }
+ 
+-    if (buffer_count != 0 &&
+-        !vmsvga3d_dxvk_d3d11_set_constant_buffers1(
+-            dxvk, cid, stage_index, start_slot, buffer_count,
+-            &dxvk->d3d11_bound_constant_buffer_first_constant[stage_index]
+-                                                              [start_slot],
+-            &dxvk->d3d11_bound_constant_buffer_num_constants[stage_index]
+-                                                             [start_slot])) {
+-        return false;
+-    }
++    if (buffer_count != 0) {
++        for (i = 0; i < buffer_count; i++) {
++            VMSVGA3DDxvkConstantBuffer *buffer =
++                vmsvga3d_dxvk_d3d11_constant_buffer_find(
++                    dxvk, cid, stage_index, start_slot + i, NULL);
+ 
+-    dxvk->d3d11_constant_buffer_start_slot[stage_index] = 0;
+-    dxvk->d3d11_constant_buffer_num_buffers[stage_index] = 0;
+-    return true;
+-}
++            if (buffer != NULL) {
++                buffers[i] = buffer->chunk->buffer;
++                first_constants[i] = buffer->first_constant;
++                constant_counts[i] = buffer->num_constants;
++            }
++        }
+ 
+-bool vmsvga3d_dxvk_d3d11_constant_buffers1_flush_all(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid)
+-{
+-    uint32_t stage_index;
+-
+-    if (dxvk == NULL) {
+-        return false;
+-    }
+-
+-    for (stage_index = 0; stage_index < SVGA3D_NUM_SHADERTYPE;
+-         stage_index++) {
+-        if (!vmsvga3d_dxvk_d3d11_constant_buffers1_flush(
+-                dxvk, cid, stage_index)) {
++        if (!vmsvga3d_dxvk_get_method(
++                dxvk->d3d11_context1, methods[stage_index],
++                &set_buffers, sizeof(set_buffers))) {
+             return false;
+         }
++        set_buffers(dxvk->d3d11_context1, start_slot, buffer_count, buffers,
++                    first_constants, constant_counts);
+     }
+ 
++    dxvk->d3d11_constant_buffer_start_slot[stage_index] = 0;
++    dxvk->d3d11_constant_buffer_num_buffers[stage_index] = 0;
+     return true;
+-}
+-
+-bool vmsvga3d_dxvk_d3d11_set_constant_buffers1(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, uint32_t stage_index,
+-    uint32_t start_slot, uint32_t buffer_count,
+-    const uint32_t *first_constants, const uint32_t *constant_counts)
+-{
+-#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+-    VMSVGA3DDxvkD3D11SetConstantBuffers1 set_buffers = NULL;
+-    void *buffers[SVGA3D_DX_MAX_CONSTBUFFERS] = { NULL };
+-    uint32_t method;
+-    uint32_t i;
+-
+-    if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_context1 == NULL ||
+-        stage_index >= SVGA3D_NUM_SHADERTYPE ||
+-        start_slot > SVGA3D_DX_MAX_CONSTBUFFERS ||
+-        buffer_count > SVGA3D_DX_MAX_CONSTBUFFERS - start_slot ||
+-        (buffer_count != 0 &&
+-         (first_constants == NULL || constant_counts == NULL))) {
+-        return false;
+-    }
+-
+-    switch (stage_index) {
+-    case 0:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_VS_SET_CONSTANT_BUFFERS1;
+-        break;
+-    case 1:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_PS_SET_CONSTANT_BUFFERS1;
+-        break;
+-    case 2:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_GS_SET_CONSTANT_BUFFERS1;
+-        break;
+-    case 3:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_HS_SET_CONSTANT_BUFFERS1;
+-        break;
+-    case 4:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_DS_SET_CONSTANT_BUFFERS1;
+-        break;
+-    case 5:
+-        method = VMSVGA3D_DXVK_ID3D11DEVICECONTEXT1_CS_SET_CONSTANT_BUFFERS1;
+-        break;
+-    default:
+-        return false;
+-    }
+-
+-    for (i = 0; i < buffer_count; i++) {
+-        VMSVGA3DDxvkConstantBuffer *buffer =
+-            vmsvga3d_dxvk_d3d11_constant_buffer_find(
+-                dxvk, cid, stage_index, start_slot + i, NULL);
+-
+-        if (buffer != NULL) {
+-            if (buffer->buffer == NULL) {
+-                return false;
+-            }
+-            buffers[i] = buffer->buffer;
+-        }
+-    }
+-
+-    if (buffer_count == 0) {
+-        return true;
+-    }
+-
+-    if (!vmsvga3d_dxvk_get_method(
+-            dxvk->d3d11_context1, method,
+-            &set_buffers, sizeof(set_buffers))) {
+-        return false;
+-    }
+-
+-    set_buffers(dxvk->d3d11_context1, start_slot, buffer_count, buffers,
+-                first_constants, constant_counts);
+-
+-    return true;
+ #else
+     (void)dxvk;
+     (void)cid;
+     (void)stage_index;
+-    (void)start_slot;
+-    (void)buffer_count;
+-    (void)first_constants;
+-    (void)constant_counts;
+     return false;
+ #endif
+ }
+@@ -6854,43 +6658,14 @@
+ void vmsvga3d_dxvk_d3d11_constant_buffer_context_destroy(
+     VMSVGA3DDxvk *dxvk, uint32_t cid)
+ {
+-    VMSVGA3DDxvkConstantBuffer **link;
++    uint32_t stage;
++    uint32_t slot;
+ 
+-    if (dxvk == NULL) {
+-        return;
+-    }
+-
+-    link = &dxvk->d3d11_constant_buffers;
+-
+-    while (*link != NULL) {
+-        VMSVGA3DDxvkConstantBuffer *buffer = *link;
+-
+-        if (buffer->cid != cid) {
+-            link = &buffer->next;
+-            continue;
++    for (stage = 0; stage < SVGA3D_NUM_SHADERTYPE; stage++) {
++        for (slot = 0; slot < SVGA3D_DX_MAX_CONSTBUFFERS; slot++) {
++            (void)vmsvga3d_dxvk_d3d11_constant_buffer_destroy(
++                dxvk, cid, stage, slot);
+         }
+-
+-        if (buffer->stage_index < SVGA3D_NUM_SHADERTYPE &&
+-            buffer->slot < SVGA3D_DX_MAX_CONSTBUFFERS &&
+-            dxvk->d3d11_bound_constant_buffer_valid[buffer->stage_index]
+-                                                       [buffer->slot] &&
+-            dxvk->d3d11_bound_constant_buffers[buffer->stage_index]
+-                                                  [buffer->slot] ==
+-                buffer->buffer) {
+-            dxvk->d3d11_bound_constant_buffers[buffer->stage_index]
+-                                                  [buffer->slot] = NULL;
+-            dxvk->d3d11_bound_constant_buffer_valid[buffer->stage_index]
+-                                                       [buffer->slot] = false;
+-        }
+-
+-#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+-        if (buffer->buffer != NULL) {
+-            vmsvga3d_dxvk_release(buffer->buffer,
+-                                  VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+-        }
+-#endif
+-        *link = buffer->next;
+-        g_free(buffer);
+     }
+ }
+ 
+@@ -12862,7 +12637,335 @@
+ }
+ 
+ 
++/*
++ * Reading a texture back without waiting for the GPU: it copies the texture to
++ * a staging texture, and a query tells when that is done.  A window is read
++ * back once for every frame, so the staging textures are used again.
++ */
++struct vmsvga3d_dxvk_readback_s {
++    void *staging;
++    void *query;
++    uint32_t width;
++    uint32_t height;
++    uint32_t format;
++    bool busy;
++    VMSVGA3DDxvkReadback *next;
++};
++
++#define VMSVGA3D_DXVK_READBACKS_MAX 8u
++
+ #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++static void vmsvga3d_dxvk_d3d11_readback_free(VMSVGA3DDxvkReadback *readback)
++{
++    if (readback->staging != NULL) {
++        vmsvga3d_dxvk_release(readback->staging, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
++    }
++    if (readback->query != NULL) {
++        vmsvga3d_dxvk_release(readback->query, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
++    }
++    g_free(readback);
++}
++
++static void vmsvga3d_dxvk_d3d11_readbacks_release(VMSVGA3DDxvk *dxvk)
++{
++    while (dxvk->d3d11_readbacks != NULL) {
++        VMSVGA3DDxvkReadback *readback = dxvk->d3d11_readbacks;
++
++        dxvk->d3d11_readbacks = readback->next;
++        vmsvga3d_dxvk_d3d11_readback_free(readback);
++    }
++    for (uint32_t i = 0; i < VMSVGA3D_DXVK_GPU_MARKS; i++) {
++        if (dxvk->d3d11_marks[i].query != NULL) {
++            vmsvga3d_dxvk_release(dxvk->d3d11_marks[i].query,
++                                  VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
++            dxvk->d3d11_marks[i].query = NULL;
++        }
++    }
++    dxvk->d3d11_marks_set = dxvk->d3d11_marks_done = 0;
++}
++
++/* An idle staging texture of this size, or a new one in place of an idle one
++ * of another size.  NULL when all of them are on their way. */
++static VMSVGA3DDxvkReadback *vmsvga3d_dxvk_d3d11_readback_get(
++    VMSVGA3DDxvk *dxvk, uint32_t width, uint32_t height, uint32_t format)
++{
++    VMSVGA3DDxvkD3D11CreateTexture2D create_texture2d = NULL;
++    VMSVGA3DDxvkD3D11CreateQuery create_query = NULL;
++    VMSVGA3DDxvkD3D11QueryDesc query_desc = { 0 }; /* D3D11_QUERY_EVENT */
++    VMSVGA3DDxvkD3D11Texture2DDesc desc = {
++        .width = width,
++        .height = height,
++        .mip_levels = 1,
++        .array_size = 1,
++        .format = format,
++        .sample_desc.count = 1,
++        .usage = VMSVGA3D_DXVK_D3D11_USAGE_STAGING,
++        .cpu_access_flags = VMSVGA3D_DXVK_D3D11_CPU_ACCESS_READ,
++    };
++    VMSVGA3DDxvkReadback *readback;
++    VMSVGA3DDxvkReadback **idle = NULL;
++    VMSVGA3DDxvkReadback **link;
++    uint32_t count = 0;
++
++    for (link = &dxvk->d3d11_readbacks; *link != NULL; link = &(*link)->next) {
++        readback = *link;
++        count++;
++        if (readback->busy) {
++            continue;
++        }
++        if (readback->width == width && readback->height == height &&
++            readback->format == format) {
++            return readback;
++        }
++        idle = link;
++    }
++
++    if (count >= VMSVGA3D_DXVK_READBACKS_MAX) {
++        if (idle == NULL) {
++            return NULL;
++        }
++        readback = *idle;
++        *idle = readback->next;
++        vmsvga3d_dxvk_d3d11_readback_free(readback);
++    }
++
++    if (!vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_device, VMSVGA3D_DXVK_ID3D11DEVICE_CREATE_TEXTURE2D,
++            &create_texture2d, sizeof(create_texture2d)) ||
++        !vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_device, VMSVGA3D_DXVK_ID3D11DEVICE_CREATE_QUERY,
++            &create_query, sizeof(create_query))) {
++        return NULL;
++    }
++
++    readback = g_new0(VMSVGA3DDxvkReadback, 1);
++    if (!vmsvga3d_dxvk_succeeded(create_texture2d(
++            dxvk->d3d11_device, &desc, NULL, &readback->staging)) ||
++        !vmsvga3d_dxvk_succeeded(create_query(
++            dxvk->d3d11_device, &query_desc, &readback->query)) ||
++        readback->staging == NULL || readback->query == NULL) {
++        vmsvga3d_dxvk_d3d11_readback_free(readback);
++        return NULL;
++    }
++    readback->width = width;
++    readback->height = height;
++    readback->format = format;
++    readback->next = dxvk->d3d11_readbacks;
++    dxvk->d3d11_readbacks = readback;
++    return readback;
++}
++#endif
++
++VMSVGA3DDxvkReadback *vmsvga3d_dxvk_d3d11_readback_begin(
++    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface, uint32_t subresource)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    VMSVGA3DDxvkD3D11CopySubresourceRegion copy_region = NULL;
++    VMSVGA3DDxvkD3D11End end_query = NULL;
++    VMSVGA3DDxvkD3D11Flush flush = NULL;
++    const VMSVGA3DD3D10CreateDesc *desc;
++    VMSVGA3DDxvkReadback *readback;
++    uint32_t mip_level;
++
++    if (!vmsvga3d_dxvk_ready(dxvk) || dxvk->d3d11_device == NULL ||
++        dxvk->d3d11_context == NULL || surface == NULL ||
++        !surface->d3d11_resident || surface->d3d11_resource == NULL) {
++        return NULL;
++    }
++
++    desc = &surface->d3d11_desc;
++    if (!desc->valid ||
++        desc->resource_dimension !=
++            VMSVGA3D_DXVK_D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
++        desc->sample_count != 1 || desc->mip_levels == 0 ||
++        subresource >= (uint64_t)desc->mip_levels * desc->array_size ||
++        !vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_context,
++            VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_COPY_SUBRESOURCE_REGION,
++            &copy_region, sizeof(copy_region)) ||
++        !vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_context, VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_END,
++            &end_query, sizeof(end_query)) ||
++        !vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_context, VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_FLUSH,
++            &flush, sizeof(flush))) {
++        return NULL;
++    }
++
++    mip_level = subresource % desc->mip_levels;
++    readback = vmsvga3d_dxvk_d3d11_readback_get(
++        dxvk, MAX(1u, desc->width >> mip_level),
++        MAX(1u, desc->height >> mip_level),
++        desc->readback_format != 0 ? desc->readback_format : desc->format);
++    if (readback == NULL) {
++        return NULL;
++    }
++
++    copy_region(dxvk->d3d11_context, readback->staging, 0, 0, 0, 0,
++                surface->d3d11_resource, subresource, NULL);
++    end_query(dxvk->d3d11_context, readback->query);
++    flush(dxvk->d3d11_context);
++    readback->busy = true;
++    return readback;
++#else
++    (void)dxvk;
++    (void)surface;
++    (void)subresource;
++    return NULL;
++#endif
++}
++
++/* An error counts as done, else somebody waits forever for a lost GPU. */
++static bool vmsvga3d_dxvk_d3d11_event_done(VMSVGA3DDxvk *dxvk, void *query)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    VMSVGA3DDxvkD3D11GetData get_data = NULL;
++
++    return !vmsvga3d_dxvk_get_method(
++               dxvk->d3d11_context, VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_GET_DATA,
++               &get_data, sizeof(get_data)) ||
++           get_data(dxvk->d3d11_context, query, NULL, 0,
++                    VMSVGA3D_DXVK_D3D11_ASYNC_GETDATA_DONOTFLUSH) != 1;
++#else
++    (void)dxvk;
++    (void)query;
++    return true;
++#endif
++}
++
++bool vmsvga3d_dxvk_d3d11_readback_done(VMSVGA3DDxvk *dxvk,
++                                       const VMSVGA3DDxvkReadback *readback)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    return vmsvga3d_dxvk_d3d11_event_done(dxvk, readback->query);
++#else
++    (void)dxvk;
++    (void)readback;
++    return true;
++#endif
++}
++
++/* Waits for the GPU when it is not done. */
++const uint8_t *vmsvga3d_dxvk_d3d11_readback_map(
++    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkReadback *readback, uint32_t *row_pitch)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    VMSVGA3DDxvkD3D11Map map = NULL;
++    VMSVGA3DDxvkD3D11MappedSubresource mapped = { 0 };
++
++    if (!vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_context, VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_MAP, &map,
++            sizeof(map)) ||
++        !vmsvga3d_dxvk_succeeded(map(dxvk->d3d11_context, readback->staging, 0,
++                                     VMSVGA3D_DXVK_D3D11_MAP_READ, 0,
++                                     &mapped))) {
++        return NULL;
++    }
++    *row_pitch = mapped.row_pitch;
++    return mapped.data;
++#else
++    (void)dxvk;
++    (void)readback;
++    (void)row_pitch;
++    return NULL;
++#endif
++}
++
++void vmsvga3d_dxvk_d3d11_readback_end(VMSVGA3DDxvk *dxvk,
++                                      VMSVGA3DDxvkReadback *readback,
++                                      bool mapped)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    VMSVGA3DDxvkD3D11Unmap unmap = NULL;
++
++    if (mapped &&
++        vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_context, VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_UNMAP,
++            &unmap, sizeof(unmap))) {
++        unmap(dxvk->d3d11_context, readback->staging, 0);
++    }
++#else
++    (void)dxvk;
++    (void)mapped;
++#endif
++    readback->busy = false;
++}
++
++void vmsvga3d_dxvk_d3d11_mark_set(VMSVGA3DDxvk *dxvk, int64_t now_us)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    VMSVGA3DDxvkD3D11CreateQuery create_query = NULL;
++    VMSVGA3DDxvkD3D11QueryDesc desc = { 0 }; /* D3D11_QUERY_EVENT */
++    VMSVGA3DDxvkD3D11End end_query = NULL;
++    VMSVGA3DDxvkGpuMark *mark;
++
++    if (!vmsvga3d_dxvk_d3d11_ready(dxvk) || dxvk->d3d11_context == NULL ||
++        dxvk->d3d11_marks_set - dxvk->d3d11_marks_done >=
++            VMSVGA3D_DXVK_GPU_MARKS) {
++        return;
++    }
++
++    mark = &dxvk->d3d11_marks[dxvk->d3d11_marks_set % VMSVGA3D_DXVK_GPU_MARKS];
++    if ((mark->query == NULL &&
++         (!vmsvga3d_dxvk_get_method(
++              dxvk->d3d11_device, VMSVGA3D_DXVK_ID3D11DEVICE_CREATE_QUERY,
++              &create_query, sizeof(create_query)) ||
++          !vmsvga3d_dxvk_succeeded(create_query(dxvk->d3d11_device, &desc,
++                                                &mark->query)) ||
++          mark->query == NULL)) ||
++        !vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_context, VMSVGA3D_DXVK_ID3D11DEVICECONTEXT_END,
++            &end_query, sizeof(end_query))) {
++        return;
++    }
++    end_query(dxvk->d3d11_context, mark->query);
++    mark->time_us = now_us;
++    dxvk->d3d11_marks_set++;
++#else
++    (void)dxvk;
++    (void)now_us;
++#endif
++}
++
++bool vmsvga3d_dxvk_d3d11_mark_done(VMSVGA3DDxvk *dxvk, uint64_t mark)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    while (dxvk->d3d11_marks_done < mark &&
++           vmsvga3d_dxvk_d3d11_event_done(
++               dxvk, dxvk->d3d11_marks[dxvk->d3d11_marks_done %
++                                       VMSVGA3D_DXVK_GPU_MARKS].query)) {
++        dxvk->d3d11_marks_done++;
++    }
++    return dxvk->d3d11_marks_done >= mark;
++#else
++    (void)dxvk;
++    (void)mark;
++    return true;
++#endif
++}
++
++uint64_t vmsvga3d_dxvk_d3d11_mark_behind(VMSVGA3DDxvk *dxvk, int64_t since_us)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    uint64_t mark;
++
++    if (dxvk == NULL) {
++        return 0;
++    }
++    for (mark = dxvk->d3d11_marks_set; mark > dxvk->d3d11_marks_done; mark--) {
++        if (dxvk->d3d11_marks[(mark - 1) % VMSVGA3D_DXVK_GPU_MARKS].time_us <
++                since_us) {
++            return vmsvga3d_dxvk_d3d11_mark_done(dxvk, mark) ? 0 : mark;
++        }
++    }
++#else
++    (void)dxvk;
++    (void)since_us;
++#endif
++    return 0;
++}
++
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+ static bool vmsvga3d_dxvk_d3d11_rtv_desc(
+     const VMSVGA3DD3D10RTVDesc *src, VMSVGA3DDxvkD3D11RTVDesc *dst)
+ {
+@@ -16615,8 +16718,11 @@
+         use_iosurface, force_full, tilediff_rc);
+ }
+ 
+-static bool vmsvga3d_dxvk_cross_api_sync_metal(
+-    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface, bool d3d11_to_d3d9)
++/* The D3D9 side of "legacy" and the D3D11 side of "modern" are often the same
++ * guest surface.  They are two when a D3D9 program presents its picture. */
++static bool vmsvga3d_dxvk_cross_api_copy_metal(
++    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *legacy,
++    VMSVGA3DDxvkSurface *modern, bool d3d11_to_d3d9)
+ {
+ #if defined(__APPLE__)
+     static const VMSVGA3DDxvkGuid iid_d3d9_vk_tex = {
+@@ -16646,25 +16752,25 @@
+ 
+     if (!vmsvga_metal_cross_api_sync_enabled() ||
+         !vmsvga3d_dxvk_ready(dxvk) || !dxvk->d3d11_ready ||
+-        dxvk->d3d11_context == NULL || surface == NULL ||
+-        !surface->d3d9_resident || !surface->d3d11_resident ||
+-        surface->d3d9_resource == NULL || surface->d3d11_resource == NULL ||
+-        !surface->d3d11_desc.valid ||
+-        surface->d3d11_desc.resource_dimension !=
++        dxvk->d3d11_context == NULL || legacy == NULL || modern == NULL ||
++        !legacy->d3d9_resident || !modern->d3d11_resident ||
++        legacy->d3d9_resource == NULL || modern->d3d11_resource == NULL ||
++        !modern->d3d11_desc.valid ||
++        modern->d3d11_desc.resource_dimension !=
+             VMSVGA3D_DXVK_D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
+-        surface->d3d11_desc.sample_count != 1 ||
+-        surface->d3d11_desc.array_size != 1 ||
+-        (surface->d3d9_resource_type != VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
+-         surface->d3d9_resource_type != VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE)) {
++        modern->d3d11_desc.sample_count != 1 ||
++        modern->d3d11_desc.array_size != 1 ||
++        (legacy->d3d9_resource_type != VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
++         legacy->d3d9_resource_type != VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE)) {
+         return false;
+     }
+ 
+-    mip_levels = surface->d3d11_desc.mip_levels;
++    mip_levels = modern->d3d11_desc.mip_levels;
+     if (mip_levels == 0 ||
+-        (surface->d3d9_resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE &&
++        (legacy->d3d9_resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_SURFACE &&
+          mip_levels != 1) ||
+-        (surface->d3d9_resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
+-         surface->d3d9_levels != 0 && surface->d3d9_levels != mip_levels)) {
++        (legacy->d3d9_resource_type == VMSVGA3D_D3D9_HOST_RESOURCE_TEXTURE &&
++         legacy->d3d9_levels != 0 && legacy->d3d9_levels != mip_levels)) {
+         return false;
+     }
+ 
+@@ -16674,10 +16780,10 @@
+         return false;
+     }
+ 
+-    if (!vmsvga3d_dxvk_get_method(surface->d3d9_resource,
++    if (!vmsvga3d_dxvk_get_method(legacy->d3d9_resource,
+                                   VMSVGA3D_DXVK_IUNKNOWN_QUERY_INTERFACE,
+                                   &qi, sizeof(qi)) ||
+-        !vmsvga3d_dxvk_succeeded(qi(surface->d3d9_resource, &iid_d3d9_vk_tex,
++        !vmsvga3d_dxvk_succeeded(qi(legacy->d3d9_resource, &iid_d3d9_vk_tex,
+                                     &vk_tex)) ||
+         vk_tex == NULL) {
+         goto out;
+@@ -16691,10 +16797,10 @@
+ 
+     qi = NULL;
+     get_info = NULL;
+-    if (!vmsvga3d_dxvk_get_method(surface->d3d11_resource,
++    if (!vmsvga3d_dxvk_get_method(modern->d3d11_resource,
+                                   VMSVGA3D_DXVK_IUNKNOWN_QUERY_INTERFACE,
+                                   &qi, sizeof(qi)) ||
+-        !vmsvga3d_dxvk_succeeded(qi(surface->d3d11_resource, &iid_dxgi_vk_surf,
++        !vmsvga3d_dxvk_succeeded(qi(modern->d3d11_resource, &iid_dxgi_vk_surf,
+                                     &vk_surf)) ||
+         vk_surf == NULL) {
+         goto out;
+@@ -16767,13 +16873,6 @@
+             mip_levels, 1u);
+     }
+ 
+-    if (ok) {
+-        surface->gpu_auth = VMSVGA3D_DXVK_AUTH_BOTH;
+-        if (!d3d11_to_d3d9) {
+-            vmsvga3d_dxvk_mark_d3d11_write(surface);
+-        }
+-    }
+-
+ out:
+     if (vk_surf != NULL) {
+         vmsvga3d_dxvk_release(vk_surf, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
+@@ -16783,7 +16882,7 @@
+     }
+     return ok;
+ #else
+-    (void)dxvk; (void)surface; (void)d3d11_to_d3d9;
++    (void)dxvk; (void)legacy; (void)modern; (void)d3d11_to_d3d9;
+     return false;
+ #endif
+ }
+@@ -16791,13 +16890,32 @@
+ bool vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface)
+ {
+-    return vmsvga3d_dxvk_cross_api_sync_metal(dxvk, surface, true);
++    if (!vmsvga3d_dxvk_cross_api_copy_metal(dxvk, surface, surface, true)) {
++        return false;
++    }
++    surface->gpu_auth = VMSVGA3D_DXVK_AUTH_BOTH;
++    return true;
+ }
+ 
+ bool vmsvga3d_dxvk_cross_api_sync_d3d9_to_d3d11(
+     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *surface)
+ {
+-    return vmsvga3d_dxvk_cross_api_sync_metal(dxvk, surface, false);
++    if (!vmsvga3d_dxvk_cross_api_copy_metal(dxvk, surface, surface, false)) {
++        return false;
++    }
++    vmsvga3d_dxvk_mark_d3d11_write(surface);
++    return true;
++}
++
++bool vmsvga3d_dxvk_d3d9_present_to_d3d11(
++    VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkSurface *source,
++    VMSVGA3DDxvkSurface *destination)
++{
++    if (!vmsvga3d_dxvk_cross_api_copy_metal(dxvk, source, destination, false)) {
++        return false;
++    }
++    vmsvga3d_dxvk_mark_d3d11_write(destination);
++    return true;
+ }
+ 
+ bool vmsvga3d_dxvk_d3d9_legacy_present_copy(
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/vmware_vga_gmr.c b/src/qemu/hw/display/vmsvga3d/vmware_vga_gmr.c
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_gmr.c	2026-12-22 18:36:32
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_gmr.c	2026-12-23 01:54:29
+@@ -1081,6 +1081,12 @@
+     s->screen_base = new_base;
+     s->screen_base_size = size;
+     s->screen_stride = stride;
++#ifdef __APPLE__
++    /* The tile comparison sends only what changed, and the new memory holds
++     * nothing yet: without this the desktop stays black after a full-screen
++     * program, except for what Windows draws again. */
++    vmsvga_metal_tilediff_reset();
++#endif
+ 
+     return true;
+ }
+@@ -1398,6 +1404,9 @@
+         s->screen_base = new_base;
+         s->screen_base_size = (size_t)size64;
+         s->screen_stride = stride;
++#ifdef __APPLE__
++        vmsvga_metal_tilediff_reset(); /* as in vmsvga_screen_base_resize */
++#endif
+ 
+         if (vmsvga_trace_flight_enabled()) {
+             fprintf(stderr,
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu10.c b/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu10.c
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu10.c	2026-12-22 05:07:58
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu10.c	2026-12-23 06:57:44
+@@ -7624,38 +7624,12 @@
+ 
+     stage_count = vmsvga3d_dx_shader_stage_count(s);
+     for (stage = 0; stage < stage_count; stage++) {
+-        uint32_t start_slot = context->constant_buffer_start_slot[stage];
+-        uint32_t count = context->constant_buffer_num_buffers[stage];
+-
+-        if (count == 0) {
++        if (context->constant_buffer_num_buffers[stage] == 0) {
+             continue;
+         }
+ 
+-        if (s->vgpu_generation == VMSVGA_VGPU_11) {
+-            /*
+-             * VirtualBox binds the snapshot buffers through the D3D11.1
+-             * *SetConstantBuffers1 entry points for all six shader stages.
+-             * The DXVK helper preserves the SVGA 16-slot shadow while
+-             * clipping the native call to D3D11's 14 constant-buffer slots.
+-             */
+-            (void)vmsvga3d_dxvk_d3d11_constant_buffers1_flush(
+-                s->dxvk, cid, stage);
+-        } else {
+-            /* The SVGA protocol shadows 16 constant-buffer slots, while the
+-             * native D3D10/D3D11 API exposes only 14.  VirtualBox preserves
+-             * slots 14-15 in the context MOB but clips the backend
+-             * SetConstantBuffers call here.
+-             */
+-            if (start_slot >= 14u) {
+-                count = 0;
+-            } else if (count > 14u - start_slot) {
+-                count = 14u - start_slot;
+-            }
+-            if (count != 0) {
+-                (void)vmsvga3d_dxvk_d3d11_set_constant_buffers(
+-                    s->dxvk, cid, stage, start_slot, count);
+-            }
+-        }
++        (void)vmsvga3d_dxvk_d3d11_constant_buffers1_flush(
++            s->dxvk, cid, stage);
+ 
+         /* VirtualBox clears the pending range after the void D3D call even if
+          * the backend/runtime reports a problem through debug diagnostics.
+@@ -9116,7 +9090,6 @@
+ 
+ static void vmsvga3d_perf_profile_report(struct vmsvga_state_s *s)
+ {
+-    static int profile_enabled = -1;
+     struct vmsvga_perf_counters_s *p;
+     struct vmsvga_perf_counters_s *l;
+     struct vmsvga3d_dxvk_perf_s *d;
+@@ -9125,11 +9098,7 @@
+     uint64_t elapsed_ms;
+     uint64_t interval_ms;
+ 
+-    if (G_UNLIKELY(profile_enabled < 0)) {
+-        profile_enabled =
+-            g_strcmp0(g_getenv("VMVGA_PROFILE"), "1") == 0 ? 1 : 0;
+-    }
+-    if (!profile_enabled) {
++    if (vmsvga3d_profile_time() == 0) {
+         return;
+     }
+ 
+@@ -9273,6 +9242,8 @@
+             " sync11=%" PRIu64 " sync11-us=%" PRIu64
+             " shadow9=%" PRIu64 " shadow9-us=%" PRIu64
+             " shadow11=%" PRIu64 " shadow11-us=%" PRIu64
++            " deferred=%" PRIu64 " deferred-wait=%" PRIu64
++            " gpu-behind=%" PRIu64
+             " handoff9=%" PRIu64 " handoff9-us=%" PRIu64
+             " handoff11=%" PRIu64 " handoff11-us=%" PRIu64
+             " gpu-ho11=%" PRIu64 " gpu-ho11-us=%" PRIu64
+@@ -9313,6 +9284,9 @@
+             p->shadow_readback_d3d9_us - l->shadow_readback_d3d9_us,
+             p->shadow_readback_d3d11 - l->shadow_readback_d3d11,
+             p->shadow_readback_d3d11_us - l->shadow_readback_d3d11_us,
++            p->deferred_readbacks - l->deferred_readbacks,
++            p->deferred_waits - l->deferred_waits,
++            p->gpu_behind - l->gpu_behind,
+             p->handoff_d3d9_to_shadow - l->handoff_d3d9_to_shadow,
+             p->handoff_d3d9_to_shadow_us - l->handoff_d3d9_to_shadow_us,
+             p->handoff_d3d11_to_shadow - l->handoff_d3d11_to_shadow,
+@@ -10680,7 +10654,6 @@
+     VMSVGA3DDXContext *context;
+     uint32_t old_cid;
+     uint32_t stage;
+-    uint32_t slot;
+     uint32_t new_vb_count;
+     int64_t switch_start_us;
+ 
+@@ -10717,41 +10690,17 @@
+     }
+     s->svga3d->active_dx_context_id = SVGA3D_INVALID_ID;
+ 
+-    /* The backend makes every constant-buffer slot pending again on a context
+-     * switch.  vGPU11 has separate renderer-side pending/range metadata for
+-     * SetConstantBuffers1, so rebuild it from the selected context's shadow
+-     * before the next draw.  vGPU10 keeps the existing VS/PS/GS tracker.
++    /* Every constant-buffer slot is pending again after a context switch, in
++     * the guest context and in the renderer.
+      */
+-    if (s->vgpu_generation == VMSVGA_VGPU_11) {
+-        for (stage = 0; stage < vmsvga3d_dx_shader_stage_count(s); stage++) {
+-            context->constant_buffer_start_slot[stage] = 0;
+-            context->constant_buffer_num_buffers[stage] =
+-                SVGA3D_DX_MAX_CONSTBUFFERS;
+-
+-            for (slot = 0; slot < SVGA3D_DX_MAX_CONSTBUFFERS; slot++) {
+-                const SVGA3dConstantBufferBinding *binding =
+-                    &context->shadow.shaderState[stage].constantBuffers[slot];
+-                uint32_t aligned_size = 0;
+-
+-                if (binding->sid != SVGA3D_INVALID_ID) {
+-                    aligned_size = (binding->sizeInBytes + 255u) & ~255u;
+-                    if (aligned_size > 4096u * 16u) {
+-                        aligned_size = 4096u * 16u;
+-                    }
+-                }
+-
+-                if (!vmsvga3d_dxvk_d3d11_constant_buffer_range_set(
+-                        s->dxvk, stage, slot, 0, aligned_size / 16u)) {
+-                    return false;
+-                }
+-            }
+-        }
+-    } else {
+-        for (stage = 0; stage < SVGA3D_NUM_SHADERTYPE_DX10; stage++) {
+-            context->constant_buffer_start_slot[stage] = 0;
+-            context->constant_buffer_num_buffers[stage] =
+-                SVGA3D_DX_MAX_CONSTBUFFERS;
+-        }
++    for (stage = 0; stage < vmsvga3d_dx_shader_stage_count(s); stage++) {
++        context->constant_buffer_start_slot[stage] = 0;
++        context->constant_buffer_num_buffers[stage] =
++            SVGA3D_DX_MAX_CONSTBUFFERS;
++        (void)vmsvga3d_dxvk_d3d11_constant_buffer_mark_pending(
++            s->dxvk, stage, 0);
++        (void)vmsvga3d_dxvk_d3d11_constant_buffer_mark_pending(
++            s->dxvk, stage, SVGA3D_DX_MAX_CONSTBUFFERS - 1u);
+     }
+ 
+     /* ClearState also clears all vertex-buffer slots.  Re-mark the selected
+@@ -12208,6 +12157,33 @@
+         s, cid, context->shadow.renderState.depthStencilViewId, true);
+ }
+ 
++static bool vmsvga3d_d3d11_constant_buffer_mark_pending(
++    VMSVGA3DDXContext *context, uint32_t stage_index, uint32_t slot)
++{
++    uint32_t new_start;
++    uint32_t new_end;
++
++    if (context == NULL || stage_index >= SVGA3D_NUM_SHADERTYPE ||
++        slot >= SVGA3D_DX_MAX_CONSTBUFFERS) {
++        return false;
++    }
++
++    if (context->constant_buffer_num_buffers[stage_index] == 0) {
++        context->constant_buffer_start_slot[stage_index] = slot;
++        context->constant_buffer_num_buffers[stage_index] = 1;
++    } else {
++        new_start = MIN(context->constant_buffer_start_slot[stage_index], slot);
++        new_end = context->constant_buffer_start_slot[stage_index] +
++                  context->constant_buffer_num_buffers[stage_index];
++        new_end = MAX(new_end, slot + 1u);
++        context->constant_buffer_start_slot[stage_index] = new_start;
++        context->constant_buffer_num_buffers[stage_index] =
++            new_end - new_start;
++    }
++
++    return true;
++}
++
+ static bool vmsvga3d_d3d10_constant_buffers_refresh_sid_range_live(
+     struct vmsvga_state_s *s, SVGA3dSurfaceId sid,
+     uint32_t dirty_start, uint32_t dirty_end)
+@@ -12293,10 +12269,13 @@
+                         continue;
+                     }
+ 
+-                    success = vmsvga3d_dxvk_d3d11_constant_buffer_update(
+-                        s->dxvk, cid, stage, slot,
+-                        surface->mips[0].data + binding->offsetInBytes,
+-                        copy_size, aligned_size);
++                    success = vmsvga3d_dxvk_d3d11_constant_buffer_snapshot(
++                                  s->dxvk, cid, stage, slot,
++                                  surface->mips[0].data +
++                                      binding->offsetInBytes,
++                                  copy_size, aligned_size) &&
++                              vmsvga3d_d3d11_constant_buffer_mark_pending(
++                                  context, stage, slot);
+                     VMVGA_TRACE_LOCAL(
+                         VMVGA_TRACE_3D,
+                         "DX-CB-REFRESH cid=%u stage=%u slot=%u sid=%u "
+@@ -12886,10 +12865,10 @@
+ 
+     VMVGA_TRACE_LOCAL(
+         VMVGA_TRACE_3D,
+-        "GB-UPDATE sid=%u sub=%u box=%u,%u,%u/%ux%ux%u backend=%s "
+-        "result=OK",
++        "GB-UPDATE sid=%u sub=%u box=%u,%u,%u/%ux%ux%u mobid=%u "
++        "backend=%s result=OK",
+         command->sid, command->subResource, layout.box.x, layout.box.y,
+-        layout.box.z, layout.box.w, layout.box.h, layout.box.d,
++        layout.box.z, layout.box.w, layout.box.h, layout.box.d, mobid,
+         d3d9_resident ? "d3d9" : (d3d11_resident ? "d3d11" : "cpu"));
+ 
+     (void)vmsvga3d_surface_changed_live(
+@@ -13114,7 +13093,8 @@
+     }
+ 
+     image = &surface->mips[subresource];
+-    if (image->data == NULL || image->pitch == 0 || image->plane_size == 0 ||
++    if (!vmsvga3d_surface_image_ensure_data(image) || image->pitch == 0 ||
++        image->plane_size == 0 ||
+         image->data_size == 0 || image->plane_size % image->pitch != 0 ||
+         image->data_size % image->plane_size != 0 || image->size.depth != 1) {
+         return false;
+@@ -13212,7 +13192,8 @@
+         return true;
+     }
+ 
+-    if (image->data == NULL || image->pitch == 0 || image->plane_size == 0 ||
++    if (!vmsvga3d_surface_image_ensure_data(image) || image->pitch == 0 ||
++        image->plane_size == 0 ||
+         image->data_size == 0 || image->plane_size % image->pitch != 0 ||
+         image->data_size % image->plane_size != 0 ||
+         !vmsvga3d_d3d10_update_box_live(
+@@ -13480,6 +13461,83 @@
+     return true;
+ }
+ 
++/*
++ * The guest reads every frame of a window back when a program presents it the
++ * old way (all of Direct3D 9, older Direct3D 11).  Waiting for the GPU there
++ * would leave it idle while the next frame is decoded.  So the command stream
++ * goes on, and only the guest gets to see the end of this command buffer, and
++ * of those after it, when the picture is in its memory.
++ */
++static bool vmsvga3d_d3d10_readback_deferred_live(
++    struct vmsvga_state_s *s, const SVGAOTableSurfaceEntry *entry,
++    const SVGA3dCmdDXReadbackSubResource *command)
++{
++    VMSVGA3DSurface *surface = s->svga3d->surfaces[command->sid];
++    SVGAMobId mobid = le32_to_cpu(entry->mobid);
++    VMSVGA3DD3D9TransferSurface d3d9_info = { 0 };
++    VMSVGA3DD3D10MobLayout layout;
++    VMSVGA3DDxvkReadback *readback;
++    const VMSVGA3DSurfaceImage *image;
++    VMSVGA3DDeferred *deferred;
++    VMSVGA3DMob *mob;
++    uint64_t end;
++
++    /* Only the render thread comes back to look whether the GPU is done. */
++    if (!s->render_thread_started || !s->cb_exec_active || bql_locked() ||
++        surface == NULL || surface->mips == NULL ||
++        surface->dxvk_surface == NULL ||
++        command->subResource >= surface->mip_count ||
++        surface->multisample_count > 1 || surface->format == SVGA3D_BUFFER ||
++        surface->format == SVGA3D_NV12 || surface->format == SVGA3D_YUY2 ||
++        vmsvga3d_d3d10_1d_d24s8_shadow_eligible(surface,
++                                                command->subResource) ||
++        !vmsvga3d_dxvk_d3d11_surface_subresource_gpu_dirty(
++            surface->dxvk_surface, command->subResource) ||
++        (vmsvga3d_d3d9_runtime_surface_info(s, surface, &d3d9_info) &&
++         d3d9_info.resident &&
++         vmsvga3d_dxvk_surface_authoritative_backend(
++             surface->dxvk_surface, true) != VMSVGA3D_DXVK_BACKEND_D3D11)) {
++        return false;
++    }
++
++    image = &surface->mips[command->subResource];
++    mob = vmsvga3d_mob_lookup(s, mobid);
++    if (mob == NULL || image->pitch == 0 ||
++        image->plane_size != image->data_size ||
++        image->plane_size % image->pitch != 0 ||
++        !vmsvga3d_d3d10_mob_subresource_layout_live(
++            entry, surface, command->subResource, &layout) ||
++        layout.row_pitch < image->pitch) {
++        return false;
++    }
++    end = (uint64_t)layout.subresource_offset +
++          (uint64_t)(image->plane_size / image->pitch) * layout.row_pitch;
++    if (end > mob->gbo.size) {
++        return false;
++    }
++
++    readback = vmsvga3d_dxvk_d3d11_readback_begin(
++        s->dxvk, surface->dxvk_surface, command->subResource);
++    if (readback == NULL) {
++        return false;
++    }
++
++    deferred = vmsvga3d_deferred_add(s);
++    deferred->kind = VMSVGA3D_DEFERRED_READBACK;
++    deferred->mobid = mobid;
++    deferred->offset = layout.subresource_offset;
++    deferred->readback = readback;
++    deferred->format = surface->format;
++    deferred->row_pitch = layout.row_pitch;
++    deferred->row_bytes = image->pitch;
++    deferred->row_count = image->plane_size / image->pitch;
++    s->perf.deferred_readbacks++;
++    VMVGA_TRACE_LOCAL(VMVGA_TRACE_3D,
++                      "GB-READBACK sid=%u sub=%u mobid=%u result=DEFERRED",
++                      command->sid, command->subResource, mobid);
++    return true;
++}
++
+ static bool vmsvga3d_d3d10_readback_subresource_live(
+     struct vmsvga_state_s *s,
+     const SVGA3dCmdDXReadbackSubResource *command)
+@@ -13501,6 +13559,10 @@
+         return false;
+     }
+ 
++    if (vmsvga3d_d3d10_readback_deferred_live(s, &entry, command)) {
++        return true;
++    }
++
+     mob = vmsvga3d_mob_get(s, le32_to_cpu(entry.mobid));
+     /* VBox leaves the successful OTable-read status unchanged if the surface
+      * currently has no MOB backing. */
+@@ -13599,8 +13661,8 @@
+ 
+     VMVGA_TRACE_LOCAL(
+         VMVGA_TRACE_3D,
+-        "GB-READBACK sid=%u sub=%u result=OK",
+-        command->sid, command->subResource);
++        "GB-READBACK sid=%u sub=%u mobid=%u result=OK",
++        command->sid, command->subResource, mob->mobid);
+     return true;
+ }
+ 
+@@ -14373,8 +14435,8 @@
+ 
+     source_image = &source->mips[source_subresource];
+     destination_image = &destination->mips[destination_subresource];
+-    if (source_image->data == NULL || source_image->pitch == 0 ||
+-        source_image->plane_size == 0 || source_image->data_size == 0 ||
++    if (!vmsvga3d_surface_image_ensure_data(source_image) ||
++        source_image->pitch == 0 || source_image->plane_size == 0 || source_image->data_size == 0 ||
+         source_image->plane_size % source_image->pitch != 0 ||
+         source_image->data_size % source_image->plane_size != 0 ||
+         source_image->size.width == 0 || source_image->size.height == 0 ||
+@@ -15826,10 +15888,11 @@
+         VMSVGA3DSurfaceImage *image = &surface->mips[subresource];
+         uint32_t rows;
+ 
+-        if (image->data == NULL || image->pitch == 0 ||
++        if (image->pitch == 0 ||
+             image->plane_size == 0 || image->data_size == 0 ||
+             image->size.depth != 1 || image->plane_size % image->pitch != 0 ||
+-            image->data_size != image->plane_size) {
++            image->data_size != image->plane_size ||
++            !vmsvga3d_surface_image_ensure_data(image)) {
+             goto out;
+         }
+         rows = image->plane_size / image->pitch;
+@@ -15990,7 +16053,26 @@
+     } else if ((destination->surface_flags &
+                 SVGA3D_SURFACE_BIND_RENDER_TARGET) == 0) {
+         skip_reason = "destination-bind";
+-    } else if (source_image->data == NULL || destination_image->data == NULL) {
++    } else if (vmsvga3d_dxvk_surface_info(destination->dxvk_surface,
++                                          &destination_legacy) &&
++               destination_legacy.resident) {
++        skip_reason = "destination-d3d9-resident";
++    } else if (vmsvga3d_d3d10_copy_surface_materialize_live(
++                   s, destination, VMSVGA3D_D3D10_CREATE_TEXTURE) &&
++               vmsvga3d_dxvk_d3d9_present_to_d3d11(
++                   s->dxvk, source->dxvk_surface, destination->dxvk_surface)) {
++        /* The GPU copies it, and nobody waits. */
++        s->perf.cross_api_gpu_d3d9_to_d3d11++;
++        VMVGA_TRACE_LOCAL(
++            VMVGA_TRACE_3D,
++            "PRESENTBLT fast=d3d9-gpu src=%u/%u dst=%u/%u result=OK",
++            command->srcSid, command->srcSubResource, command->dstSid,
++            command->destSubResource);
++        return true;
++    } else if (!vmsvga3d_surface_image_ensure_data(source_image) ||
++               !vmsvga3d_surface_image_ensure_data(destination_image)) {
++        /* A shadow exists only after somebody asked for it.  Without this the
++         * window of a D3D9 program stays black. */
+         skip_reason = "shadow-data";
+     } else if (source_image->pitch == 0) {
+         skip_reason = "source-pitch-zero";
+@@ -16006,11 +16088,6 @@
+         skip_reason = "destination-data-size";
+     } else if (destination_image->plane_size % destination_image->pitch != 0) {
+         skip_reason = "destination-pitch-layout";
+-    } else if (!vmsvga3d_dxvk_surface_info(
+-                   destination->dxvk_surface, &destination_legacy)) {
+-        skip_reason = "destination-surface-info";
+-    } else if (destination_legacy.resident) {
+-        skip_reason = "destination-d3d9-resident";
+     }
+ 
+     if (skip_reason != NULL) {
+@@ -17274,16 +17351,8 @@
+ static bool vmsvga3d_d3d10_mob_fence64_live(
+     struct vmsvga_state_s *s, const SVGA3dCmdDXMobFence64 *command)
+ {
+-    VMSVGA3DMob *mob;
+-
+-    if (s == NULL || command == NULL) {
+-        return false;
+-    }
+-
+-    mob = vmsvga3d_mob_get(s, command->mobId);
+-
+-    return mob != NULL &&
+-           vmsvga3d_mob_write(s, mob, command->mobOffset,
++    return s != NULL && command != NULL &&
++           vmsvga3d_mob_fence(s, command->mobId, command->mobOffset,
+                               &command->value, sizeof(command->value));
+ }
+ 
+@@ -17327,43 +17396,13 @@
+         s->dxvk, cid, command->queryId, plan.enabled, plan.predicate_value);
+ }
+ 
+-static bool vmsvga3d_d3d11_constant_buffer_mark_pending(
+-    VMSVGA3DDXContext *context, uint32_t stage_index, uint32_t slot)
+-{
+-    uint32_t new_start;
+-    uint32_t new_end;
+-
+-    if (context == NULL || stage_index >= SVGA3D_NUM_SHADERTYPE ||
+-        slot >= SVGA3D_DX_MAX_CONSTBUFFERS) {
+-        return false;
+-    }
+-
+-    if (context->constant_buffer_num_buffers[stage_index] == 0) {
+-        context->constant_buffer_start_slot[stage_index] = slot;
+-        context->constant_buffer_num_buffers[stage_index] = 1;
+-    } else {
+-        new_start = MIN(context->constant_buffer_start_slot[stage_index], slot);
+-        new_end = context->constant_buffer_start_slot[stage_index] +
+-                  context->constant_buffer_num_buffers[stage_index];
+-        new_end = MAX(new_end, slot + 1u);
+-        context->constant_buffer_start_slot[stage_index] = new_start;
+-        context->constant_buffer_num_buffers[stage_index] =
+-            new_end - new_start;
+-    }
+-
+-    return true;
+-}
+-
+ static bool vmsvga3d_d3d10_constant_buffer_live(
+     struct vmsvga_state_s *s, uint32_t cid,
+     const VMSVGA3DD3D10ConstantBufferPlan *plan,
+     const VMSVGA3DSurface *surface)
+ {
+     VMSVGA3DDXContext *context = vmsvga3d_dx_context(s, cid);
+-    uint8_t *upload = NULL;
+     bool success;
+-    uint32_t new_start;
+-    uint32_t new_end;
+ 
+     if (s == NULL || context == NULL || plan == NULL ||
+         plan->stage_index >= SVGA3D_NUM_SHADERTYPE_DX10 ||
+@@ -17387,44 +17426,17 @@
+             return false;
+         }
+ 
+-        upload = g_try_malloc0(plan->backend_buffer_size);
+-        if (upload == NULL) {
+-            return false;
+-        }
+-
+-        if (plan->backend_copy_size != 0) {
+-            memcpy(upload,
+-                   surface->mips[0].data + plan->initial_data_offset,
+-                   plan->backend_copy_size);
+-        }
+-
+-        success = vmsvga3d_dxvk_d3d11_constant_buffer_define(
+-            s->dxvk, cid, plan->stage_index, plan->slot, upload,
+-            plan->backend_buffer_size);
+-        g_free(upload);
++        success = vmsvga3d_dxvk_d3d11_constant_buffer_snapshot(
++            s->dxvk, cid, plan->stage_index, plan->slot,
++            surface->mips[0].data + plan->initial_data_offset,
++            plan->backend_copy_size, plan->backend_buffer_size);
+     }
+ 
+-    if (!success) {
+-        return false;
+-    }
+-
+     /* Match DXCONSTANTBUFFERSTATE::StartSlot/NumBuffers: SET tracks one
+      * contiguous pending range, including unchanged slots between two writes.
+      */
+-    if (context->constant_buffer_num_buffers[plan->stage_index] == 0) {
+-        context->constant_buffer_start_slot[plan->stage_index] = plan->slot;
+-        context->constant_buffer_num_buffers[plan->stage_index] = 1;
+-    } else {
+-        new_start = MIN(context->constant_buffer_start_slot[plan->stage_index],
+-                        plan->slot);
+-        new_end = context->constant_buffer_start_slot[plan->stage_index] +
+-                  context->constant_buffer_num_buffers[plan->stage_index];
+-        new_end = MAX(new_end, plan->slot + 1u);
+-        context->constant_buffer_start_slot[plan->stage_index] = new_start;
+-        context->constant_buffer_num_buffers[plan->stage_index] =
+-            new_end - new_start;
+-    }
+-    return true;
++    return success && vmsvga3d_d3d11_constant_buffer_mark_pending(
++                          context, plan->stage_index, plan->slot);
+ }
+ 
+ static bool vmsvga3d_d3d10_constant_buffer_offset_live(
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu11.c b/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu11.c
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu11.c	2026-12-22 05:07:58
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu11.c	2026-12-23 06:57:44
+@@ -593,46 +593,6 @@
+         dxvk, cid, &plan, surface_data, surface_bytes);
+ }
+ 
+-VMSVGA3DD3D11Level vmsvga3d_d3d11_constant_buffers_bind_live(
+-    VMSVGA3DDxvk *dxvk, uint32_t cid, SVGA3dShaderType type,
+-    uint32_t start_slot, uint32_t buffer_count,
+-    const uint32_t *first_constants, const uint32_t *constant_counts)
+-{
+-    VMSVGA3DD3D11Level level;
+-    uint32_t stage_index;
+-
+-    if (dxvk == NULL || start_slot > SVGA3D_DX_MAX_CONSTBUFFERS ||
+-        buffer_count > SVGA3D_DX_MAX_CONSTBUFFERS - start_slot ||
+-        (buffer_count != 0 &&
+-         (first_constants == NULL || constant_counts == NULL))) {
+-        return VMSVGA3D_D3D11_LEVEL_INVALID;
+-    }
+-
+-    level = vmsvga3d_d3d11_shader_stage(type, &stage_index);
+-    if (level == VMSVGA3D_D3D11_LEVEL_INVALID) {
+-        return level;
+-    }
+-
+-    /* The SVGA context shadows 16 slots, but D3D11 exposes only 14 native
+-     * constant-buffer slots.  Match VirtualBox and preserve slots 14-15 only
+-     * in the context shadow.
+-     */
+-    if (start_slot >= 14u) {
+-        buffer_count = 0;
+-    } else if (buffer_count > 14u - start_slot) {
+-        buffer_count = 14u - start_slot;
+-    }
+-
+-    if (buffer_count != 0 &&
+-        !vmsvga3d_dxvk_d3d11_set_constant_buffers1(
+-            dxvk, cid, stage_index, start_slot, buffer_count,
+-            first_constants, constant_counts)) {
+-        return VMSVGA3D_D3D11_LEVEL_INVALID;
+-    }
+-
+-    return level;
+-}
+-
+ VMSVGA3DD3D11Level vmsvga3d_d3d11_uav_define_live(
+     VMSVGA3DDxvk *dxvk, uint32_t cid, SVGA3dUAViewId view_id,
+     const SVGACOTableDXUAViewEntry *entry)
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu9.c b/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu9.c
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu9.c	2026-12-22 05:07:58
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu9.c	2026-12-23 06:57:44
+@@ -3070,13 +3070,13 @@
+                 }
+             }
+             {
+-                int64_t t0 = g_get_monotonic_time();
++                int64_t t0 = vmsvga3d_profile_time();
+ 
+                 if (vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                         s->dxvk, surface->dxvk_surface)) {
+                     s->perf.cross_api_gpu_d3d11_to_d3d9++;
+                     s->perf.cross_api_gpu_d3d11_to_d3d9_us +=
+-                        g_get_monotonic_time() - t0;
++                        vmsvga3d_profile_time() - t0;
+                     return true;
+                 }
+             }
+@@ -3103,13 +3103,13 @@
+                 vmsvga3d_dxvk_surface_materialize(s->dxvk,
+                                                   surface->dxvk_surface,
+                                                   &plan)) {
+-                int64_t t0 = g_get_monotonic_time();
++                int64_t t0 = vmsvga3d_profile_time();
+ 
+                 if (vmsvga3d_dxvk_cross_api_sync_d3d11_to_d3d9(
+                         s->dxvk, surface->dxvk_surface)) {
+                     s->perf.cross_api_gpu_d3d11_to_d3d9++;
+                     s->perf.cross_api_gpu_d3d11_to_d3d9_us +=
+-                        g_get_monotonic_time() - t0;
++                        vmsvga3d_profile_time() - t0;
+                     for (uint32_t level = 0; level < surface->mip_count;
+                          level++) {
+                         vmsvga3d_content_set(surface, level,
+@@ -6391,21 +6391,22 @@
+         }
+     }
+ 
+-    if (!vmsvga3d_d3d9_clear_shadow_non_msaa(
+-            s, command->cid, command->clearFlag, command->color,
+-            command->depth, command->stencil, rect_count, rects,
+-            &skipped_multisample_shadow)) {
++    d3d_flags = vmsvga3d_d3d9_clear_flags(effective_clear_flags);
++    if (d3d_flags == 0) {
+         g_free(d3d_rects);
+-        return VMSVGA3D_D3D9_ACCEL_FAILED;
++        return VMSVGA3D_D3D9_ACCEL_COMPLETE;
+     }
+-
+-    d3d_flags = vmsvga3d_d3d9_clear_flags(effective_clear_flags);
+-    if (d3d_flags == 0 ||
+-        !vmsvga3d_dxvk_clear(
++    if (!vmsvga3d_dxvk_clear(
+             s->dxvk, color_targets, color_levels, depth_stencil,
+             depth_stencil_level, d3d_rects, rect_count, &plan->clear_scissor,
+             d3d_flags, plan->color, plan->depth, plan->stencil)) {
+-        if (skipped_multisample_shadow) {
++        /* Only now the CPU does it: that takes a millisecond for a large
++         * target, and it cannot clear floating point formats at all. */
++        if (!vmsvga3d_d3d9_clear_shadow_non_msaa(
++                s, command->cid, command->clearFlag, command->color,
++                command->depth, command->stencil, rect_count, rects,
++                &skipped_multisample_shadow) ||
++            skipped_multisample_shadow) {
+             g_free(d3d_rects);
+             return VMSVGA3D_D3D9_ACCEL_FAILED;
+         }
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/ui/cocoa.m b/src/qemu/ui/cocoa.m
+--- a/src/qemu/ui/cocoa.m	2026-12-22 21:19:42
++++ b/src/qemu/ui/cocoa.m	2026-12-23 01:54:29
+@@ -36,6 +36,7 @@
+ #include "ui/console.h"
+ #include "ui/input.h"
+ #include "ui/kbd-state.h"
++#include "ui/vim-host-bridge.h"
+ #include "system/system.h"
+ #include "system/runstate.h"
+ #include "system/runstate-action.h"
+@@ -111,6 +112,10 @@
+ 
+ static bool allow_events;
+ 
++static bool frame_announced;    /* showFrame is on its way to the main thread */
++static uint64_t frame_sequence; /* the last frame of the graphics card that went to the window; 0: none */
++static uint64_t refresh_period = GUI_REFRESH_INTERVAL_DEFAULT; /* ms, of the Mac's screen */
++
+ static NSInteger cbchangecount = -1;
+ static QemuClipboardInfo *cbinfo;
+ static QemuEvent cbevent;
+@@ -200,6 +205,9 @@
+     CALayer *cursorLayer;
+     CAMetalLayer *metalLayer;
+     id<MTLCommandQueue> metalQueue;
++    BOOL showsFrames;       /* the metal layer shows frames of the graphics card */
++    int framesWaiting;      /* given to macOS, not on the screen yet */
++    CFTimeInterval lastFrame;
+     QEMUCursor *cursor;
+     int mouseX;
+     int mouseY;
+@@ -208,6 +216,8 @@
+ - (void) switchSurface:(pixman_image_t *)image;
+ - (void) presentMetal:(id<MTLTexture>)texture done:(void (*)(void *))done
+                opaque:(void *)opaque;
++- (void) showFrame;
++- (void) updateVisibility;
+ - (void) grabMouse;
+ - (void) ungrabMouse;
+ - (void) setFullGrab:(id)sender;
+@@ -654,8 +664,10 @@
+             CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
+             CVDisplayLinkRelease(displayLink);
+             if (!(period.flags & kCVTimeIsIndefinite)) {
+-                qemu_console_listener_set_refresh(&dcl,
+-                                                  1000 * period.timeValue / period.timeScale);
++                refresh_period = 1000 * period.timeValue / period.timeScale;
++                if (qemu_metal_zc_is_visible()) {
++                    qemu_console_listener_set_refresh(&dcl, refresh_period);
++                }
+                 info.refresh_rate = (int64_t)1000 * period.timeScale / period.timeValue;
+             }
+         }
+@@ -706,8 +718,10 @@
+ 
+ - (void) switchSurface:(pixman_image_t *)image
+ {
+-    [metalLayer setHidden:YES];
+     COCOA_DEBUG("QemuCocoaView: switchSurface\n");
++    [metalLayer setHidden:YES];
++    showsFrames = NO;
++    qatomic_set(&frame_sequence, 0);
+ 
+     int w = pixman_image_get_width(image);
+     int h = pixman_image_get_height(image);
+@@ -730,6 +744,7 @@
+     }
+ 
+     pixman_image = image;
++    [self showFrame];
+ }
+ 
+ - (void) presentMetal:(id<MTLTexture>)texture done:(void (*)(void *))done
+@@ -740,6 +755,7 @@
+         metalLayer.device = texture.device;
+         metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+         metalLayer.framebufferOnly = NO;
++        metalLayer.colorspace = colorspace; /* as in drawRect */
+         metalLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+         metalQueue = [texture.device newCommandQueue];
+         [[self layer] insertSublayer:metalLayer below:cursorLayer];
+@@ -748,10 +764,12 @@
+     [CATransaction setDisableActions:YES];
+     metalLayer.frame = [self bounds];
+     metalLayer.drawableSize = CGSizeMake(texture.width, texture.height);
++    metalLayer.magnificationFilter = zoom_interpolation == kCGInterpolationNone ? kCAFilterNearest : kCAFilterLinear;
+     metalLayer.hidden = NO;
+     [CATransaction commit];
+     id<CAMetalDrawable> drawable = [metalLayer nextDrawable];
+     if (!drawable || !metalQueue) {
++        qatomic_set(&frame_sequence, 0); /* cocoa_refresh tries again */
+         done(opaque);
+         return;
+     }
+@@ -765,9 +783,75 @@
+     [blit endEncoding];
+     [command presentDrawable:drawable];
+     [command addCompletedHandler:^(id<MTLCommandBuffer> cb) { done(opaque); }];
++    framesWaiting++;
++    lastFrame = CACurrentMediaTime();
++    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            framesWaiting = MAX(framesWaiting - 1, 0);
++            [self showFrame];
++        });
++    }];
+     [command commit];
+ }
+ 
++/*
++ * The VMware graphics card leaves finished frames in memory that the GPU shares between processes (IOSurface). They go to the
++ * window without a copy through the CPU: no readback, no drawRect and no wait for the timer behind cocoa_refresh. The card
++ * leaves this path when Windows draws without 3D, for example while it starts; then drawRect shows the picture as before.
++ */
++- (void) showFrame
++{
++    void *texture;
++    uint64_t sequence;
++
++    if (!qemu_metal_zc_is_active()) {
++        if (showsFrames) {
++            showsFrames = NO;
++            [metalLayer setHidden:YES];
++            [self setNeedsDisplay:YES];
++        }
++        return;
++    }
++    if (!qemu_metal_zc_is_visible()) {
++        return; /* a screenshot of a hidden window makes a frame, too */
++    }
++    /* Only the newest frame counts, and nextDrawable blocks the main thread when three are waiting. The end of a wait calls again;
++     * the time limit is for a frame that macOS dropped without telling. */
++    if (framesWaiting >= 2) {
++        if (CACurrentMediaTime() - lastFrame < 0.1) {
++            return;
++        }
++        framesWaiting = 0;
++    }
++    /* A frame of another size belongs to a resolution that switchSurface has not heard of yet, or not anymore. */
++    if (!qemu_metal_zc_has_new_frame(frame_sequence) ||
++        !qemu_metal_zc_acquire_mtl_texture(screen.width, screen.height, &texture, NULL, NULL, &sequence)) {
++        return;
++    }
++    qatomic_set(&frame_sequence, sequence);
++    showsFrames = YES;
++    [self presentMetal:(id<MTLTexture>)texture done:qemu_metal_zc_release_mtl_texture opaque:texture];
++}
++
++/* A window that nobody sees (closed to the background, minimized, covered, on another space) gets no frames, and the card is asked for
++ * news as rarely as without a window. When it comes back, the card sends the newest frame at once. */
++- (void) updateVisibility
++{
++    bool visible = ([[self window] occlusionState] & NSWindowOcclusionStateVisible) != 0;
++
++    if (visible == qemu_metal_zc_is_visible()) {
++        return;
++    }
++    qemu_metal_zc_set_visible(visible);
++    with_bql(^{
++        if (dcl.ds) {
++            qemu_console_listener_set_refresh(&dcl, visible ? refresh_period : GUI_REFRESH_INTERVAL_IDLE);
++        }
++    });
++    qatomic_set(&frame_sequence, 0); /* send the picture again even if Windows has drawn nothing meanwhile */
++    [self showFrame];
++}
++
+ - (void) setFullGrab:(id)sender
+ {
+     COCOA_DEBUG("QemuCocoaView: setFullGrab\n");
+@@ -1390,6 +1474,7 @@
+ {
+     COCOA_DEBUG("QemuCocoaAppController: applicationDidFinishLaunching\n");
+     allow_events = true;
++    [cocoaView updateVisibility];
+ }
+ 
+ - (void)applicationWillTerminate:(NSNotification *)aNotification
+@@ -1493,6 +1578,11 @@
+     [cocoaView sendWindowSize];
+ }
+ 
++- (void)windowDidChangeOcclusionState:(NSNotification *)notification
++{
++    [cocoaView updateVisibility];
++}
++
+ - (void)windowDidBecomeKey:(NSNotification *)notification
+ {
+     tools_event("focus 1");
+@@ -1803,7 +1893,8 @@
+     g_free(icon_path_c);
+     NSImage *icon = [[NSImage alloc] initWithContentsOfFile:icon_path];
+     NSString *version = @"WVM, based on QEMU emulator version " QEMU_FULL_VERSION;
+-    NSString *copyright = @QEMU_COPYRIGHT;
++    /* The app is by wwlinux; the GPL asks to keep the notice of QEMU, which this program is. */
++    NSString *copyright = @"\u00a9 2026 wwlinux\nQEMU: " QEMU_COPYRIGHT;
+     NSDictionary *options;
+     if (icon) {
+         options = @{
+@@ -2176,10 +2267,23 @@
+ 
+ 
+ #pragma mark qemu
++/* A frame of the graphics card is ready, or it stopped making them. Any thread may call this. */
++static void cocoa_frame_ready(void)
++{
++    if (qatomic_xchg(&frame_announced, true)) {
++        return;
++    }
++    dispatch_async(dispatch_get_main_queue(), ^{
++        qatomic_set(&frame_announced, false);
++        smp_mb();
++        [cocoaView showFrame];
++    });
++}
++
+ static void cocoa_update(DisplayChangeListener *dcl,
+                          int x, int y, int w, int h)
+ {
+-    if (cocoa_metal_active) {
++    if (cocoa_metal_active || qemu_metal_zc_is_active()) {
+         return;
+     }
+     COCOA_DEBUG("qemu_cocoa: cocoa_update\n");
+@@ -2217,6 +2321,9 @@
+     if (!cocoa_metal_active) {
+         qemu_console_hw_update(dcl->con);
+     }
++    if (qemu_metal_zc_has_new_frame(qatomic_read(&frame_sequence))) {
++        cocoa_frame_ready(); /* usually it is on the screen already; this is for one that macOS did not take */
++    }
+ 
+     if (cbchangecount != [[NSPasteboard generalPasteboard] changeCount]) {
+         qemu_clipboard_info_unref(cbinfo);
+@@ -2325,6 +2432,9 @@
+     [cocoaView notifyMouseModeChange];
+     [cocoaView updateUIInfo];
+ 
++    qemu_metal_zc_set_notify_cb(cocoa_frame_ready);
++    qemu_metal_zc_set_frontend_ready(true);
++
+     qemu_event_init(&cbevent, false);
+     cbowner = [[QemuCocoaPasteboardTypeOwner alloc] init];
+     qemu_clipboard_peer_register(&cbpeer);
+@@ -2344,6 +2454,8 @@
+         return;
+     }
+ 
++    qemu_metal_zc_set_frontend_ready(false);
++    qemu_metal_zc_set_notify_cb(NULL);
+     qemu_console_unregister_listener(&dcl);
+     g_clear_pointer(&kbd, qkbd_state_free);
+     qemu_remove_mouse_mode_change_notifier(&mouse_mode_change_notifier);
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/qemu/ui/ui-qmp-cmds.c b/src/qemu/ui/ui-qmp-cmds.c
+--- a/src/qemu/ui/ui-qmp-cmds.c	2026-12-22 05:07:59
++++ b/src/qemu/ui/ui-qmp-cmds.c	2026-12-23 08:20:40
+@@ -26,6 +26,7 @@
+ #include "ui/vim-host-bridge.h"
+ #include "ui/dbus-display.h"
+ #include "ui/qemu-spice.h"
++#include "block/thread-pool.h"
+ #ifdef CONFIG_PNG
+ #include <png.h>
+ #endif
+@@ -255,6 +256,7 @@
+     }
+ 
+     png_init_io(png_ptr, f);
++    png_set_compression_level(png_ptr, 1); /* a tenth of the time, and a file that is a little larger */
+ 
+     png_set_IHDR(png_ptr, info_ptr, width, height, 8,
+                  PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+@@ -290,6 +292,44 @@
+ 
+ #endif /* CONFIG_PNG */
+ 
++typedef struct PngJob {
++    int fd;
++    pixman_image_t *image;
++    Error **errp;
++    bool ok;
++} PngJob;
++
++static int png_save_worker(void *opaque)
++{
++    PngJob *job = opaque;
++
++    job->ok = png_save(job->fd, job->image, job->errp);
++    return 0;
++}
++
++/*
++ * Compressing takes up to a second or more. The VM would stand still for that
++ * long, and a key that is held then repeats in Windows, so another thread
++ * does it, with a copy: the VM goes on drawing.
++ */
++static bool coroutine_fn png_save_co(int fd, pixman_image_t *image, Error **errp)
++{
++    int width = pixman_image_get_width(image);
++    int height = pixman_image_get_height(image);
++    g_autoptr(pixman_image_t) copy =
++        pixman_image_create_bits(pixman_image_get_format(image), width, height, NULL, 0);
++    PngJob job = { .fd = fd, .image = copy, .errp = errp };
++
++    if (!copy) {
++        error_setg(errp, "Not enough memory for the picture");
++        close(fd);
++        return false;
++    }
++    pixman_image_composite(PIXMAN_OP_SRC, image, NULL, copy, 0, 0, 0, 0, 0, 0, width, height);
++    thread_pool_submit_co(png_save_worker, &job);
++    return job.ok;
++}
++
+ static bool ppm_save(int fd, pixman_image_t *image, Error **errp)
+ {
+     int width = pixman_image_get_width(image);
+@@ -379,7 +419,7 @@
+      */
+     if (has_format && format == IMAGE_FORMAT_PNG) {
+         /* PNG format specified for screendump */
+-        if (!png_save(fd, image, errp)) {
++        if (!png_save_co(fd, image, errp)) {
+             qemu_unlink(filename);
+         }
+     } else {

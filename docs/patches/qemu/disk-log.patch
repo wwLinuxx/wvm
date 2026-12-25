@@ -1,0 +1,57 @@
+--- a/src/qemu/hw/ide/core.c
++++ b/src/qemu/hw/ide/core.c
+@@ -1925,6 +1925,35 @@
+     return true;
+ }
+ 
++
++/*
++ * READ LOG EXT. Windows asks for the device statistics some minutes after each start without looking whether the disk has them. When the
++ * disk refuses, Windows resets the port, and the requests that were under way are repeated (event 153).
++ */
++static bool cmd_read_log_ext(IDEState *s, uint8_t cmd)
++{
++    uint8_t log = s->sector;
++    unsigned page = s->lcyl | (s->hob_lcyl << 8);
++    unsigned count = s->nsector | (s->hob_nsector << 8);
++
++    /* one page at a time is all that these logs have */
++    if (count != 1 || (log != 0x00 && log != 0x04) || (log == 0x00 && page)) {
++        ide_abort_command(s);
++        return true;
++    }
++    memset(s->io_buffer, 0, 0x200);
++    if (log == 0x00) {              /* directory: version, then the number of pages of each log */
++        put_le16((uint16_t *)s->io_buffer, 1);
++        put_le16((uint16_t *)s->io_buffer + 0x04, 1);
++    } else if (page == 0) {         /* device statistics, the list of its pages: only this one */
++        s->io_buffer[0] = 1;        /* revision */
++        s->io_buffer[8] = 1;        /* one entry, page 0 */
++    }                               /* a page that is not there reads as zeroes */
++    s->status = READY_STAT | SEEK_STAT;
++    ide_transfer_start(s, s->io_buffer, 0x200, ide_transfer_stop);
++    ide_bus_set_irq(s->bus);
++    return false;
++}
+ 
+ /*** SMART commands ***/
+ 
+@@ -2124,6 +2153,7 @@
+     [WIN_READDMA_EXT]             = { cmd_read_dma, HD_CFA_OK },
+     [WIN_READ_NATIVE_MAX_EXT]     = { cmd_read_native_max, HD_CFA_OK | SET_DSC },
+     [WIN_MULTREAD_EXT]            = { cmd_read_multiple, HD_CFA_OK },
++    [WIN_READ_LOG_EXT]            = { cmd_read_log_ext, HD_CFA_OK | SET_DSC },
+     [WIN_WRITE]                   = { cmd_write_pio, HD_CFA_OK },
+     [WIN_WRITE_ONCE]              = { cmd_write_pio, HD_CFA_OK },
+     [WIN_WRITE_EXT]               = { cmd_write_pio, HD_CFA_OK },
+--- a/src/qemu/hw/ide/ide-internal.h
++++ b/src/qemu/hw/ide/ide-internal.h
+@@ -81,7 +81,7 @@
+ /* READ STREAM DMA EXT                  0x2A */
+ /* READ STREAM EXT                      0x2B */
+ /* reserved                             0x2C..0x2E */
+-/* READ LOG EXT                         0x2F */
++#define WIN_READ_LOG_EXT                0x2F /* 48-Bit */
+ #define WIN_WRITE                       0x30 /* 28-Bit */
+ #define WIN_WRITE_ONCE                  0x31 /* 28-Bit w/o retries, obsolete since ATA5 */
+ /* obsolete since ATA4                  0x32..0x33 */

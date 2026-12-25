@@ -1,0 +1,2837 @@
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Monitor/monitor.c b/src/engine/Monitor/monitor.c
+--- a/src/engine/Monitor/monitor.c	2026-12-22 14:43:33
++++ b/src/engine/Monitor/monitor.c	2026-12-23 03:43:24
+@@ -1088,6 +1088,7 @@
+                     u64 want = w.read[l] | X_A | (l == level && (access & 2) ? X_D : 0);
+                     if (want != w.read[l] && !__atomic_compare_exchange_n(w.chain[l], &w.read[l], want, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                         return x86_walk_mode(cr3, va, access, set_ad, 0);
++                    w.read[l] = want; // what is there now: with the old value, walk_still_valid takes a bit that the guest cleared since for one that was never set
+                 }
+                 w.dirty = w.dirty || (access & 2);
+             }
+@@ -3149,6 +3150,13 @@
+         rip = (u32)rip;
+     u32 attempts = 0;
+ again:;
++    if (c->tr_flushed) { // the code cache was reset while this vCPU slept or waited outside: its return stacks and the site are from before
++        c->tr_flushed = 0;
++        code_cache_reset = true;
++        reset_all_return_stacks();
++        site = 0;
++        kind = 0;
++    }
+     View *v = view_current();
+     if (!single) {
+         u64 hit = view_lookup(rip);
+@@ -4917,6 +4925,17 @@
+     pool_push_page_concurrent(idx);
+ }
+ 
++// Linux 6.1 and older write-protects a live entry at fork with "lock andb $0xfd, (pte)". A byte or 16-bit AND, OR or XOR is the same operation on
++// the 32 bits around it, so it goes the way of a 32-bit one. ADD could carry into the neighbour and stays out.
++static bool lse_is_narrow(u32 word, u64 far, u32 *bits, u32 *shift) {
++    u32 bytes = 1u << (word >> 30);
++    if ((word & 0xBF20CC00u) != 0x38200000u || !((word >> 12) & 3) || (far & (bytes - 1u)))
++        return false;
++    *bits = bytes * 8u;
++    *shift = (u32)(far & 3u) * 8u;
++    return true;
++}
++
+ // Concurrent PI_PT 64-bit guest page-table write (plain aligned 8B store / 64-bit CAS / SWP / LSE).
+ // Supports:
+ //   - Level-0 (PT) leaf updates + concurrent pt_flood / nobody_home L0 unshadow (when zero PTE_X_MARK),
+@@ -4936,7 +4955,7 @@
+     bool w_wb = false, w_all_zero = false;
+     i64 w_wb_delta = 0;
+     u32 kind = 0; // 1=plain, 2=cas, 3=swp, 4=lse, 5=wide8/16/32 (L0 only)
+-    u32 op_bytes = 8u;
++    u32 op_bytes = 8u, n_bits = 0, n_shift = 0;
+     if (arm_decode(word, &a) && !a.load && (a.bytes == 8u || a.bytes == 4u) &&
+         !(wp->gpa & (u64)(a.bytes - 1u)) && !arm_splits(arm_address(word, &a), &a)) {
+         kind = 1u;
+@@ -4959,6 +4978,10 @@
+             kind = 4u;
+             op_bytes = bytes;
+         }
++    } else if (lse_is_narrow(word, far, &n_bits, &n_shift)) {
++        kind = 4u;
++        op_bytes = 4u;
++        wp->gpa &= ~3ULL;
+     } else if (decode_pt_wide_store(word, far, w_buf, &w_total, &w_ea, &w_rn, &w_wb, &w_wb_delta, &w_all_zero) &&
+                (w_total == 8u || w_total == 16u || w_total == 32u) &&
+                !(w_ea & 7ULL) && ((w_ea & 0xfffULL) + w_total <= 4096u)) {
+@@ -5213,6 +5236,8 @@
+         } else {
+             u32 op = (word >> 12) & 3u;
+             u32 v = (u32)(rs == 31 ? 0 : c->x[rs]);
++            if (n_bits)
++                v = (v & ((1u << n_bits) - 1u)) << n_shift;
+             u32 old32 = op == 0 ? __atomic_fetch_add(slot4, v, __ATOMIC_SEQ_CST) :
+                         op == 1 ? __atomic_fetch_and(slot4, ~v, __ATOMIC_SEQ_CST) :
+                         op == 2 ? __atomic_fetch_xor(slot4, v, __ATOMIC_SEQ_CST) :
+@@ -5477,7 +5502,7 @@
+         c->elr += 4;
+     } else {
+         if (rt != 31)
+-            c->x[rt] = old_val;
++            c->x[rt] = n_bits ? (old_val >> n_shift) & ((1u << n_bits) - 1u) : old_val;
+         c->elr += 4;
+     }
+     return true;
+@@ -6043,13 +6068,16 @@
+         }
+         // LOCK AND/OR/XOR/ADD as LSE. Guest stores trap, but the independent
+         // A/D walkers do not: use the corresponding atomic RMW on the RAM alias.
+-        if ((word & 0xBF20CC00u) == 0xB8200000u && !(far & ((word >> 30) & 1 ? 7 : 3))) {
+-            bool wide = (word >> 30) & 1;
++        u32 n_bits = 0, n_shift = 0;
++        bool narrow = lse_is_narrow(word, far, &n_bits, &n_shift);
++        if (narrow || ((word & 0xBF20CC00u) == 0xB8200000u && !(far & ((word >> 30) & 1 ? 7 : 3)))) {
++            bool wide = !narrow && ((word >> 30) & 1);
+             u32 rs = (word >> 16) & 31, rt = word & 31, op = (word >> 12) & 3;
+             u64 *slot8 = (u64 *)RAM(w.gpa);
+-            u32 *slot4 = (u32 *)RAM(w.gpa);
++            u32 *slot4 = (u32 *)RAM(w.gpa & ~3ULL);
+             u64 v = rs == 31 ? 0 : c->x[rs];
+             if (!wide) v = (u32)v;
++            if (narrow) v = (v & ((1u << n_bits) - 1u)) << n_shift;
+             u64 old;
+             if (wide)
+                 old = op == 0 ? __atomic_fetch_add(slot8, v, __ATOMIC_SEQ_CST) :
+@@ -6067,7 +6095,7 @@
+             if (next != old)
+                 pt_slot_changed_impl(w.gpa & ~7ULL, false, wide && !is_legacy32(), old, next);
+             if (rt != 31)
+-                c->x[rt] = old;
++                c->x[rt] = narrow ? (old >> n_shift) & ((1u << n_bits) - 1u) : old;
+             c->elr += 4;
+             mon_unlock();
+             return;
+@@ -6243,6 +6271,11 @@
+     }
+ }
+ 
++// Whether this descriptor is one that SS may hold at this privilege.
++static bool stack_desc_ok(u32 ss, u64 sd, u32 cpl) {
++    return (ss & 3) == cpl && desc_dpl(sd) == cpl && (sd & DESC_S) && !(sd & DESC_CODE) && (sd & DESC_RW);
++}
++
+ // Whether entering compatibility mode with this CS and SS can stay here. False: it raised #GP or #SS, or it never returns because TCG takes the instruction at `here`.
+ static bool compat_entry_ok_with(u64 cd, u32 ss, u32 cpl, u32 seg_bad, u64 here) {
+     if ((cpl != 0 && cpl != 3) || !(cd & DESC_D) || !desc_flat(cd) || engine_compat_segments_bad(seg_bad, cpl))
+@@ -6252,7 +6285,7 @@
+         raise_gp(0, here);
+         return false;
+     }
+-    if (!desc_read(ss, &sd) || (ss & 3) != cpl || desc_dpl(sd) != cpl || !(sd & DESC_S) || (sd & DESC_CODE) || !(sd & DESC_RW)) {
++    if (!desc_read(ss, &sd) || !stack_desc_ok(ss, sd, cpl)) {
+         raise_gp(ss & ~3u, here);
+         return false;
+     }
+@@ -6640,12 +6673,26 @@
+     }
+ }
+ 
++static u32 notes_applying; // a vCPU took notes off the ring and may not have applied them all: whoever wrote those pages has to wait for it
+ static void notes_drain(void) {
++    // A thread of the host that stands still in the middle of a report holds nothing that it could wait for from here.
++    for (u32 spins = 1; __builtin_expect(__atomic_load_n(&c0->note_writers, __ATOMIC_ACQUIRE) != 0, 0); spins++) {
++        __asm__ volatile("yield");
++        if (!(spins & 0xFFF)) {
++            u64 sa0 = c->req_a[0], sa1 = c->req_a[1], sa2 = c->req_a[2];
++            c->req_a[0] = c->req_a[1] = c->req_a[2] = 0;
++            hostcall(HC_YIELD);
++            c->req_a[0] = sa0;
++            c->req_a[1] = sa1;
++            c->req_a[2] = sa2;
++        }
++    }
+     if (__atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE) == __atomic_load_n(&c0->note_tail, __ATOMIC_ACQUIRE) &&
+-        !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE))
++        !__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) && !__atomic_load_n(&notes_applying, __ATOMIC_ACQUIRE))
+         return;
+     u64 observed_at = c->profile_mmu_observations ? RSR(cntvct_el0) : 0;
+     mon_lock();
++    __atomic_store_n(&notes_applying, 1, __ATOMIC_SEQ_CST);
+     notes_drain_ring_locked();
+     if (__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE)) {
+         u64 before_code = c->stat_note_code, before_tables = c->stat_note_pt;
+@@ -6673,12 +6720,14 @@
+             }
+             notes_drain_ring_locked();
+         } while (__atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE));
++        __atomic_store_n(&notes_applying, 0, __ATOMIC_RELEASE);
+         mon_unlock();
+         if (observed_at) engine_note_rescan_record(&c->note_rescans,
+             observed_at + c->tsc_counter_offset, RSR(cntvct_el0) - observed_at,
+             c->stat_note_code - before_code, c->stat_note_pt - before_tables);
+         return;
+     }
++    __atomic_store_n(&notes_applying, 0, __ATOMIC_RELEASE);
+     mon_unlock();
+ }
+ 
+@@ -6819,7 +6868,9 @@
+     if (!stop_now && !waiting)
+         return;
+     if (found && exact) {
+-        if (stop_now && rip != c->irq_shadow_rip) { // the host wants the vCPU at an x86 boundary, with all state in place. Not inside sti's shadow, which resuming would lose: the next boundary will do
++        // A vector already taken from QEMU's APIC goes first: the stop comes at its handler. QEMU counts it as in service and does not know that
++        // the handler has not begun, so TCG would let a more important one in before it, and this one would then run on top of that one's handler.
++        if (stop_now && !(if_open && c->hybrid && c->irq_pending) && rip != c->irq_shadow_rip) { // the host wants the vCPU at an x86 boundary, with all state in place. Not inside sti's shadow, which resuming would lose: the next boundary will do
+             c->stop_requested = 0;
+             c->req_a[0] = rip;
+             c->req_r[0] = rip;
+@@ -7338,12 +7389,16 @@
+     if (to_compat && !(cd & DESC_D))
+         stop(STOP_UNSUPPORTED, here, 18, sel, cd);
+     if (to_compat) {
+-        // A long-mode kernel may jump with a null SS and restore it in the
+-        // first compatibility instructions. This is legal, but not an Engine
+-        // stack model: let TCG execute that short selector-transition window,
+-        // rather than manufacture #GP in compat_entry_ok. Ordinary flat-stack
+-        // kernel jumps stay entirely within the Engine.
+-        if (privilege == 0 && !(c->seg_sel[SEG_SS] & ~3u))
++        // The jump does not look at SS. A long-mode kernel may have a null SS
++        // here, and the boot loader GRUB has just loaded a GDT that ends before
++        // the entry of its SS; both load SS in the first compatibility
++        // instructions. This is legal, but not an Engine stack model: let TCG,
++        // which keeps the loaded SS, execute that short window, rather than
++        // manufacture #GP in compat_entry_ok. Ordinary flat-stack kernel
++        // jumps stay entirely within the Engine.
++        u32 ss = c->seg_sel[SEG_SS];
++        u64 sd;
++        if (privilege == 0 && (!(ss & ~3u) || (!is_legacy32() && !(desc_read(ss, &sd) && stack_desc_ok(ss, sd, 0)))))
+             stop(STOP_UNSUPPORTED, here, 18, sel, cd);
+         // In 32-bit protected mode a same-privilege far transfer only
+         // reloads CS. LGDT may have just replaced the entry for the cached
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/CEngine/aot_cache.c b/src/engine/Sources/CEngine/aot_cache.c
+--- a/src/engine/Sources/CEngine/aot_cache.c	2026-12-22 05:07:57
++++ b/src/engine/Sources/CEngine/aot_cache.c	2026-12-23 06:51:56
+@@ -9,6 +9,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
++#include <sys/mount.h>
+ #include <sys/stat.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -319,6 +320,7 @@
+ 
+ typedef struct AotArenaChunk {
+     struct AotArenaChunk *next;
++    size_t bytes; // of the whole mapping
+     size_t cap;
+     size_t used;
+     uint8_t data[];
+@@ -357,6 +359,9 @@
+ 
+     pthread_mutex_t lock;
+     AotArenaChunk  *arena_head;
++    AotArenaChunk  *arena_on_file; // this chunk and all behind it are mapped from arena_file; only the save worker uses the three
++    FILE           *arena_file;
++    off_t           arena_file_bytes;
+     size_t          staged_bytes;
+     size_t          staged_t2_bytes;
+     size_t          staged_pinned_bytes;
+@@ -474,14 +479,15 @@
+ static void *aot_arena_alloc_locked(AotCache *c, size_t bytes) {
+     bytes = aot_align8(bytes);
+     if (!c->arena_head || c->arena_head->cap - c->arena_head->used < bytes) {
+-        size_t chunk_cap = AOT_STAGE_ARENA_CHUNK;
+-        if (bytes > chunk_cap)
+-            chunk_cap = aot_align8(bytes);
+-        AotArenaChunk *ch = (AotArenaChunk *)malloc(sizeof(AotArenaChunk) + chunk_cap);
+-        if (!ch)
++        size_t page = (size_t)getpagesize(), size = AOT_STAGE_ARENA_CHUNK;
++        if (bytes > size - sizeof(AotArenaChunk))
++            size = (sizeof(AotArenaChunk) + bytes + page - 1U) & ~(page - 1U);
++        AotArenaChunk *ch = (AotArenaChunk *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++        if (ch == MAP_FAILED)
+             return NULL;
+         ch->next = c->arena_head;
+-        ch->cap = chunk_cap;
++        ch->bytes = size;
++        ch->cap = size - sizeof(AotArenaChunk);
+         ch->used = 0;
+         c->arena_head = ch;
+     }
+@@ -490,6 +496,28 @@
+     return ptr;
+ }
+ 
++// Everything behind the newest chunk is full and never changes again. A copy in a file without a name takes its place, so that macOS can
++// drop those pages and read them again; it would have to compress or swap the originals, up to 512 MB of them. mmap replaces a mapping in
++// one step and the bytes are the same, so readers notice nothing. Whatever fails here leaves the chunk as it was.
++static void aot_arena_to_file(AotCache *c) {
++    pthread_mutex_lock(&c->lock);
++    AotArenaChunk *newest = c->arena_head ? c->arena_head->next : NULL;
++    pthread_mutex_unlock(&c->lock);
++    struct statfs disk;
++    if (newest == c->arena_on_file || (!c->arena_file && !(c->arena_file = tmpfile())) ||
++        fstatfs(fileno(c->arena_file), &disk) != 0 || (uint64_t)disk.f_bavail * disk.f_bsize < 8ULL << 30)
++        return;
++    int fd = fileno(c->arena_file);
++    for (AotArenaChunk *ch = newest; ch != c->arena_on_file; ch = ch->next) {
++        size_t size = ch->bytes;
++        if (pwrite(fd, ch, size, c->arena_file_bytes) != (ssize_t)size ||
++            mmap(ch, size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, c->arena_file_bytes) == MAP_FAILED)
++            return;
++        c->arena_file_bytes += (off_t)size;
++    }
++    c->arena_on_file = newest;
++}
++
+ static bool aot_stage_grow_locked(AotCache *c) {
+     AotStageTable *old = c->stage_cur;
+     uint32_t old_cap = old ? old->buckets : 0U;
+@@ -633,13 +661,13 @@
+ }
+ 
+ AotCache *aot_open(const char *path, uint64_t abi_hash, uint64_t max_bytes) {
+-    if (!path || !path[0])
++    if (path && !path[0])
+         return NULL;
+     AotCache *c = (AotCache *)calloc(1, sizeof(AotCache));
+     if (!c)
+         return NULL;
+-    c->path = strdup(path);
+-    if (!c->path) {
++    c->path = path ? strdup(path) : NULL;
++    if (path && !c->path) {
+         free(c);
+         return NULL;
+     }
+@@ -665,7 +693,8 @@
+     struct timespec ts_now;
+     clock_gettime(CLOCK_MONOTONIC, &ts_now);
+     c->last_save_mono_s = (uint64_t)ts_now.tv_sec;
+-    aot_try_mmap_disk(c);
++    if (path)
++        aot_try_mmap_disk(c);
+     return c;
+ }
+ 
+@@ -693,9 +722,11 @@
+     AotArenaChunk *ch = c->arena_head;
+     while (ch) {
+         AotArenaChunk *nx = ch->next;
+-        free(ch);
++        munmap(ch, ch->bytes);
+         ch = nx;
+     }
++    if (c->arena_file)
++        fclose(c->arena_file);
+     AotStageTable *st = c->stage_cur;
+     while (st) {
+         AotStageTable *prev = st->prev_retired;
+@@ -736,7 +767,7 @@
+     return true;
+ }
+ 
+-uint64_t aot_hash_frame_cached(AotCache *c, uint64_t frame_gpa, const uint8_t page[4096]) {
++uint64_t aot_hash_frame_cached(AotCache *c, uint64_t frame_gpa, const uint8_t page[4096], const uint8_t *page_info) {
+     if (!c || !c->frame_cache)
+         return aot_hash_page(page);
+     uint64_t aligned = frame_gpa & ~0xFFFULL;
+@@ -760,8 +791,11 @@
+     }
+ 
+     uint64_t before = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
++    // A store into code drops the mark, invalidates the hash, and only then writes. A hash taken in between is that
++    // of the old code, and no later store would invalidate it. So keep it only if the mark is still there after `before`.
++    bool keep = !page_info || (__atomic_load_n(page_info, __ATOMIC_ACQUIRE) & PI_CODE);
+     uint64_t h = aot_hash_page(page);
+-    if (!aot_try_publish_frame_hash(c, e, before, aligned, h))
++    if (keep && !aot_try_publish_frame_hash(c, e, before, aligned, h))
+         h = aot_hash_page(page); // Lost the race. Return a fresh hash without evicting a newer entry.
+     __atomic_fetch_add(&c->stats.page_hash_cache_misses, 1ULL, __ATOMIC_RELAXED);
+     return h;
+@@ -1458,7 +1492,14 @@
+ #ifdef __APPLE__
+     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+ #endif
+-    (void)aot_save(c);
++    if (c->path) {
++        (void)aot_save(c);
++    } else { // nothing to save; wait for as many new blocks again before the next move
++        pthread_mutex_lock(&c->lock);
++        c->dirty_since_save = 0U;
++        pthread_mutex_unlock(&c->lock);
++    }
++    aot_arena_to_file(c);
+     pthread_mutex_lock(&c->save_lock);
+     c->async_save_running = false;
+     pthread_mutex_unlock(&c->save_lock);
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/CEngine/aot_cache.h b/src/engine/Sources/CEngine/aot_cache.h
+--- a/src/engine/Sources/CEngine/aot_cache.h	2026-12-22 08:01:12
++++ b/src/engine/Sources/CEngine/aot_cache.h	2026-12-23 03:36:24
+@@ -22,7 +22,7 @@
+ 
+ #define AOT_MAGIC_STR "HVDBTAOT"
+ #define AOT_FORMAT_VERSION 2U
+-#define AOT_EMITTER_EPOCH 140U
++#define AOT_EMITTER_EPOCH 141U
+ #define AOT_MAX_RELOCS_PER_BLOCK 512U
+ #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
+ #define AOT_NO_PATCH_WORD 0xFFFFU
+@@ -284,7 +284,8 @@
+ void      aot_close(AotCache *cache, bool save_dirty);
+ 
+ // ---- Per-Frame Page Hash Cache ----
+-uint64_t aot_hash_frame_cached(AotCache *cache, uint64_t frame_gpa, const uint8_t page[4096]);
++// page_info: the OFF_PAGEINFO byte of the frame, or NULL without a guest.
++uint64_t aot_hash_frame_cached(AotCache *cache, uint64_t frame_gpa, const uint8_t page[4096], const uint8_t *page_info);
+ void     aot_invalidate_frame_hash(AotCache *cache, uint64_t frame_gpa);
+ void     aot_clear_frame_hashes(AotCache *cache);
+ 
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/CEngine/api_atomics.c b/src/engine/Sources/CEngine/api_atomics.c
+--- a/src/engine/Sources/CEngine/api_atomics.c	2026-12-22 05:07:57
++++ b/src/engine/Sources/CEngine/api_atomics.c	2026-12-23 01:38:59
+@@ -46,8 +46,13 @@
+         unsigned char pi = __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE);
+         if (!(pi & (PI_CODE | PI_PT)) || (pi & PI_NOTE))
+             continue;
+-        if (__atomic_fetch_or(&page_info[fr], PI_NOTE, __ATOMIC_SEQ_CST) & PI_NOTE)
++        // Raised before the mark: whoever finds the mark and leaves the report to this thread, or finds its slot on the ring still empty, sees
++        // that it is under way. notes_drain waits for it.
++        __atomic_fetch_add(&c->note_writers, 1, __ATOMIC_SEQ_CST);
++        if (__atomic_fetch_or(&page_info[fr], PI_NOTE, __ATOMIC_SEQ_CST) & PI_NOTE) {
++            __atomic_fetch_sub(&c->note_writers, 1, __ATOMIC_RELEASE);
+             continue;
++        }
+         any = true;
+         // Publish summary bit with SEQ_CST before ring reservation or overflow flag so overflow rescans never miss fr.
+         uint32_t grp = fr >> NOTE_SUMMARY_SHIFT;
+@@ -65,6 +70,7 @@
+                 break;
+             }
+         }
++        __atomic_fetch_sub(&c->note_writers, 1, __ATOMIC_RELEASE);
+     }
+     return any;
+ }
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/CEngine/include/engine_abi.h b/src/engine/Sources/CEngine/include/engine_abi.h
+--- a/src/engine/Sources/CEngine/include/engine_abi.h	2026-12-22 05:07:57
++++ b/src/engine/Sources/CEngine/include/engine_abi.h	2026-12-23 01:38:59
+@@ -599,6 +599,9 @@
+     uint64_t msr_spec_ctrl;
+     // Tier-2 x87 cross-backedge residency saved guest FPSR (restored on exit stubs & t2_sync_on_trap). Append-only.
+     uint64_t t2_saved_fpsr;
++    // In the first context: how many threads are between marking a frame with PI_NOTE and having it on the ring. Append-only.
++    uint32_t note_writers;
++    uint32_t pad_note_writers;
+ } EngineCtx;
+ // Stored in page 0 (4 KiB) of OFF_PIC_TABLE (shared EL0/EL1/Host rw).
+ typedef struct {
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/CEngine/third_party/zydis/Zydis.c b/src/engine/Sources/CEngine/third_party/zydis/Zydis.c
+--- a/src/engine/Sources/CEngine/third_party/zydis/Zydis.c	2026-12-22 05:07:57
++++ b/src/engine/Sources/CEngine/third_party/zydis/Zydis.c	2026-12-23 03:36:24
+@@ -3199,7 +3199,8 @@
+                 operand->mem.index = ZYDIS_REGISTER_NONE;
+                 operand->mem.scale = 0;
+             }
+-            if (operand->mem.base == ZYDIS_REGISTER_EBP)
++            if ((operand->mem.base == ZYDIS_REGISTER_EBP) ||
++                (operand->mem.base == ZYDIS_REGISTER_R13D))
+             {
+                 if (instruction->raw.modrm.mod == 0)
+                 {
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/CEngine/tier2.c b/src/engine/Sources/CEngine/tier2.c
+--- a/src/engine/Sources/CEngine/tier2.c	2026-12-22 06:03:32
++++ b/src/engine/Sources/CEngine/tier2.c	2026-12-23 03:36:24
+@@ -434,6 +434,12 @@
+     if (is_multipage)
+         __atomic_add_fetch(&t2_stat_multipage, 1, __ATOMIC_RELAXED);
+ }
++// The loops with has_pending_ic, by T1 block. The worker looks at them up to 5000 times a second with t2_meta_lock held, so it must not go
++// through all descriptors for them. An entry whose loop was claimed, killed or evicted leaves at the next look.
++#define T2_IC_WAIT_MAX 128U
++static u32 t2_ic_wait[T2_IC_WAIT_MAX];
++static u32 t2_ic_wait_n;
++
+ // Only idle descriptors contribute to pending counts. All transitions are
+ // serialized by t2_meta_lock, including eager compilation and invalidation.
+ // A single job must not rescan all five buckets while the vCPUs wait.
+@@ -462,9 +468,16 @@
+     ld->state = T2_IDLE;
+     if (ld->attempts > 0) ld->attempts--;
+     ld->ic_defer_cnt++;
++    u32 at = 0; // it may still be there from the last time
++    while (at < t2_ic_wait_n && t2_ic_wait[at] != ld->t1_idx)
++        at++;
++    if (at == T2_IC_WAIT_MAX) // no room: it comes back through its samples
++        return;
+     if (!ld->ic_wait_start_ms)
+         ld->ic_wait_start_ms = t2_now_ms();
+     ld->has_pending_ic = true;
++    if (at == t2_ic_wait_n)
++        t2_ic_wait[t2_ic_wait_n++] = ld->t1_idx;
+     __atomic_fetch_add(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
+ }
+ 
+@@ -5687,18 +5700,20 @@
+ static void t2_recount_pending_ic_locked(void) {
+     u32 ic_cnt = 0;
+     u32 prio_cnt = 0;
++    for (u32 i = 0; i < t2_ic_wait_n; i++) {
++        const T2LoopDesc *ld = t2_t1_map_find(t2_ic_wait[i]);
++        if (ld && ld->state == T2_IDLE && ld->has_pending_ic)
++            t2_ic_wait[ic_cnt++] = t2_ic_wait[i];
++    }
++    t2_ic_wait_n = ic_cnt;
+     for (u32 b = 0; b < T2_BUCKETS; b++) {
+         T2LoopDesc *arr = t2_buckets[b];
+         u32 n = t2_bucket_cnt[b];
+         if (!arr)
+             continue;
+         for (u32 i = 0; i < n; i++) {
+-            if (arr[i].state == T2_IDLE) {
+-                if (arr[i].has_pending_ic)
+-                    ic_cnt++;
+-                if (arr[i].prio_eager_pending)
+-                    prio_cnt++;
+-            }
++            if (arr[i].state == T2_IDLE && arr[i].prio_eager_pending)
++                prio_cnt++;
+         }
+     }
+     __atomic_store_n(&t2_pending_ic_cnt, ic_cnt, __ATOMIC_RELEASE);
+@@ -5892,35 +5907,35 @@
+         int batch_n = t2_collect_batch_locked(batch, batch_max, vc, has_prio_now, any_samples, now, &cursor);
+         if (has_pic && batch_n < batch_max) {
+             bool young_ic = false;
+-            for (u32 b = 0; b < T2_BUCKETS && batch_n < batch_max; b++) {
+-                T2LoopDesc *arr = t2_buckets[b];
+-                u32 cnt = t2_bucket_cnt[b];
+-                if (!arr)
++            u32 kept = 0;
++            for (u32 i = 0; i < t2_ic_wait_n; i++) {
++                T2LoopDesc *ld = t2_t1_map_find(t2_ic_wait[i]);
++                if (!ld || ld->state != T2_IDLE || !ld->has_pending_ic)
+                     continue;
+-                for (u32 i = 0; i < cnt && batch_n < batch_max; i++) {
+-                    T2LoopDesc *ld = &arr[i];
+-                    if (ld->state != T2_IDLE || !ld->has_pending_ic)
+-                        continue;
+-                    bool ready = false;
+-                    for (u8 k = 0; k < ld->rp.ic_cnt && k < T2_MAX_IC_SITES; k++) {
+-                        bool poly = false;
+-                        if (tr_t2_ic_lookup_target_ex(ld->key, ld->rp.ic[k].site_rip, ld->rp.ic[k].pic_slot, &poly) != 0ULL || poly) {
+-                            ready = true;
+-                            break;
+-                        }
++                bool ready = false;
++                for (u8 k = 0; k < ld->rp.ic_cnt && k < T2_MAX_IC_SITES; k++) {
++                    bool poly = false;
++                    if (tr_t2_ic_lookup_target_ex(ld->key, ld->rp.ic[k].site_rip, ld->rp.ic[k].pic_slot, &poly) != 0ULL || poly) {
++                        ready = true;
++                        break;
+                     }
+-                    if (ready) {
+-                        t2_claim_locked(ld);
+-                        batch[batch_n++] = *ld;
+-                    } else if (now - ld->ic_wait_start_ms > 500ULL) {
+-                        ld->has_pending_ic = false;
+-                        ld->ic_wait_start_ms = 0;
+-                        __atomic_fetch_sub(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
+-                    } else if (now - ld->ic_wait_start_ms < 5ULL) {
+-                        young_ic = true;
+-                    }
+                 }
++                if (ready && batch_n < batch_max) {
++                    t2_claim_locked(ld);
++                    batch[batch_n++] = *ld;
++                    continue;
++                }
++                if (!ready && now - ld->ic_wait_start_ms > 500ULL) {
++                    ld->has_pending_ic = false;
++                    ld->ic_wait_start_ms = 0;
++                    __atomic_fetch_sub(&t2_pending_ic_cnt, 1U, __ATOMIC_RELEASE);
++                    continue;
++                }
++                if (now - ld->ic_wait_start_ms < 5ULL)
++                    young_ic = true;
++                t2_ic_wait[kept++] = t2_ic_wait[i];
+             }
++            t2_ic_wait_n = kept;
+             if (!__atomic_load_n(&t2_pending_ic_cnt, __ATOMIC_RELAXED))
+                 poll_us = base_us;
+             else if (young_ic)
+@@ -6045,14 +6060,20 @@
+     t2_is_eager = (eager && !strcmp(eager, "1"));
+     t2_configure_priority(aot_priority_get_stats().pages_loaded, getenv("LC_HVDBT_PRIO_UNBOUNDED"));
+     t2_log_enabled = (log_e && !strcmp(log_e, "1"));
++    // Off unless the switch is "0", because they give wrong results when another CPU uses the same memory:
++    // - Stack slots in registers and loads taken out of the loop (LICM): the loop never sees a new value,
++    //   and at its end it writes back slots that it may not have changed, over the write of the other CPU.
++    // - IV folding: the later copies of the loop have no PcMap entries. If the page goes away in the
++    //   middle of a round, the fault gets an older rip, and the stores since then run a second time.
++    // SCHED and LDP only work on folded loops, so they are off with it.
++    t2_no_stk_promo = !(no_stk && !strcmp(no_stk, "0"));
++    t2_no_licm = !(no_licm && !strcmp(no_licm, "0"));
++    t2_no_iv_fold = !(no_ivf && !strcmp(no_ivf, "0"));
+     t2_no_mem_ymm = (no_mem_ymm && !strcmp(no_mem_ymm, "1"));
+-    t2_no_stk_promo = (no_stk && !strcmp(no_stk, "1"));
+     t2_no_unroll4 = (no_u4 && !strcmp(no_u4, "1"));
+     t2_max96 = (max96 && !strcmp(max96, "1"));
+     t2_old_promo = (old_promo && !strcmp(old_promo, "1"));
+-    t2_no_iv_fold = (no_ivf && !strcmp(no_ivf, "1"));
+     t2_no_ldp = (no_ldp && !strcmp(no_ldp, "1"));
+-    t2_no_licm = (no_licm && !strcmp(no_licm, "1"));
+     t2_no_sched = (no_sch && !strcmp(no_sch, "1"));
+     t2_no_wide_pool = (no_wide && !strcmp(no_wide, "1"));
+     t2_no_acyclic = (no_acy && !strcmp(no_acy, "1"));
+@@ -6099,6 +6120,7 @@
+     t2_kill_hist_cursor = 0;
+     __atomic_store_n(&t2_pending_ic_cnt, 0U, __ATOMIC_RELEASE);
+     __atomic_store_n(&t2_pending_prio_cnt, 0U, __ATOMIC_RELEASE);
++    t2_ic_wait_n = 0;
+     if (!t2_t1_map)
+         t2_t1_map = calloc(T2_T1_HASH_SIZE, sizeof(T2T1Map));
+     else
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/CEngine/translate.c b/src/engine/Sources/CEngine/translate.c
+--- a/src/engine/Sources/CEngine/translate.c	2026-12-22 07:39:14
++++ b/src/engine/Sources/CEngine/translate.c	2026-12-23 06:51:56
+@@ -1,6 +1,7 @@
+ // Block builder: decodes x86 into a superblock, runs flag liveness, emits AArch64 and side exits, and owns block bookkeeping.
+ #include <dlfcn.h>
+ #include <libkern/OSCacheControl.h>
++#include <mach-o/loader.h>
+ #include <mach/mach_time.h>
+ #include <pthread.h>
+ #include <stdio.h>
+@@ -582,9 +583,9 @@
+     u8 p0_slot;
+     bool t2_has_loop;
+     bool hot_smc;
+-    u16 read_off, read_bytes; // what translating it read of its frame, a copy of which is at read_copy. 0 bytes: never reused
+-    bool t2_dynamic_ic; // A same-page IC callee may extend past the T1 read copy.
+-    u32 read_copy;
++    u16 read_off, read_bytes; // what translating it read of its frame, with the hash read_hash. 0 bytes: never reused
++    bool t2_dynamic_ic; // A same-page IC callee may extend past the bytes T1 read.
++    u64 read_hash;
+     u32 first_word; // its entry word, which a kill overwrites
+     u32 t2_patch_word; // word holding WORD_NOP OSR anchor (may equal entry_word)
+     u32 t2_entry_word; // nonzero if promoted into CC_T2
+@@ -861,6 +862,7 @@
+     u32 block; // 0 empty, ~0 deleted, otherwise index + 1
+ } MapEntry;
+ static MapEntry *block_map;
++static u32 last_block; // block index + 1 that the last translation returned, see block_at. 0 after a flush
+ 
+ static TrStats stats;
+ static mach_timebase_info_data_t invalidation_timebase;
+@@ -1724,10 +1726,6 @@
+     return !(__atomic_load_n(&cfg.priv[OFF_PAGEINFO + (gpa >> 12)], __ATOMIC_ACQUIRE) & mask);
+ }
+ 
+-static inline bool cal_frame_unprotected(u64 cal_va, u64 *frame) {
+-    return extra_frame_unprotected(cal_va, frame);
+-}
+-
+ // ---- Liveness ----
+ static int insn_reads(const Insn *in) {
+     int r = in->reads;
+@@ -2376,12 +2374,9 @@
+ // Blocks often die with nothing wrong with them: a view reused, a mapping rewritten. A block is a function of its x86 address, the bytes translating it read,
+ // its CPL and code size, and settings fixed for the run. So if those match it can come back, under the protection a new translation would read them under.
+ #define DEAD_SLOTS (1u << 20)
+-#define READ_COPY_BYTES (512u << 20) // virtual: touched as used. Past it, blocks just aren't reusable until the next reset
+ #define WORD_NOP 0xD503201Fu
+ #define WORD_DEAD (0xD4000001u | SVC_DEAD << 5)
+ static u32 *dead_slots; // by key and rip: a block index + 1, the last to die there. A lost entry only means translating again
+-static u8 *read_copies;
+-static u32 read_copied[2] = {1, READ_COPY_BYTES / 2};
+ 
+ static inline u32 dead_slot(u32 key, u64 rip) { return (u32)((rip * 0x9E3779B97F4A7C15ULL + key) >> 40) & (DEAD_SLOTS - 1); }
+ 
+@@ -2408,17 +2403,16 @@
+     }
+ }
+ 
++// A hash and not a copy: the copies took 260 bytes for each block, and when their space ran out no later block could be reused.
++static inline u64 read_hash_of(u64 frame, u32 off, u32 bytes) { return aot_xxh64(ram_at(frame + off), bytes, 0); }
++
+ static void remember_reads(HostBlock *hb, u64 rip) {
+     u64 page_end = (rip & ~0xfffULL) + 4096, lo = fetch_lo, hi = fetch_hi < page_end ? fetch_hi : page_end;
+-    u32 end = cur_part ? READ_COPY_BYTES : READ_COPY_BYTES / 2;
+-    if (cfg.no_reuse || hb->frame[1] != ~0ULL || hb->frame[2] != ~0ULL ||
+-        hb->frame[0] >= cfg.ram_size || read_copied[cur_part] + (hi - lo) > end)
++    if (cfg.no_reuse || hb->frame[1] != ~0ULL || hb->frame[2] != ~0ULL || hb->frame[0] >= cfg.ram_size || hi <= lo)
+         return;
+-    memcpy(read_copies + read_copied[cur_part], ram_at(hb->frame[0] + (lo & 0xfff)), hi - lo);
+-    hb->read_copy = read_copied[cur_part];
+     hb->read_off = (u16)(lo & 0xfff);
+     hb->read_bytes = (u16)(hi - lo);
+-    read_copied[cur_part] += (u32)(hi - lo);
++    hb->read_hash = read_hash_of(hb->frame[0], hb->read_off, hb->read_bytes);
+ }
+ 
+ static inline bool reuse_rejected(u32 reason) {
+@@ -2427,7 +2421,7 @@
+     return false;
+ }
+ 
+-// The T1 read copy remains valid for T1 reuse, but cannot bound a callee
++// The bytes T1 read are enough for T1 reuse, but cannot bound a callee
+ // selected later by Tier-2 from a monomorphic indirect call.
+ static inline bool smc_has_exact_range(const HostBlock *hb) {
+     return !hb->t2_dynamic_ic && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && hb->read_bytes > 0;
+@@ -2478,7 +2472,7 @@
+         return reuse_rejected(TR_REUSE_SMP_ENTRY);
+     if (ctx_ptr->vcpu_count > 1 && hb->first_word != WORD_NOP) // only a nop can come back under a peer running it
+         return reuse_rejected(TR_REUSE_SMP_ENTRY);
+-    if (memcmp(ram_at(hb->frame[0] + hb->read_off), read_copies + hb->read_copy, hb->read_bytes))
++    if (read_hash_of(hb->frame[0], hb->read_off, hb->read_bytes) != hb->read_hash)
+         return reuse_rejected(TR_REUSE_BYTES);
+     u32 *entry = cc_base + hb->entry_word, dead = WORD_DEAD;
+     if (!__atomic_compare_exchange_n(entry, &dead, hb->first_word, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+@@ -3941,6 +3935,12 @@
+     return true;
+ }
+ 
++static u64 code_frame_hash(u64 frame) {
++    // Alone, a vCPU gets here before the frame has its mark, but then no other can store to it either.
++    bool peers = cfg.priv && ctx_ptr->vcpu_count > 1;
++    return aot_hash_frame_cached(aot_cache, frame, ram_at(frame), peers ? &cfg.priv[OFF_PAGEINFO + (frame >> 12)] : NULL);
++}
++
+ static u64 aot_combine_t2_page_hashes(const T2RegionPages *rp, const u64 *hashes);
+ 
+ // Only the post-publication record path provides expected slices.
+@@ -3957,7 +3957,7 @@
+             if (!aot_hash_verified_t2_page(s, expected[i], &hashes[i]))
+                 return 0ULL;
+         } else {
+-            hashes[i] = aot_hash_frame_cached(aot_cache, s->frame_gpa, ram_at(s->frame_gpa));
++            hashes[i] = code_frame_hash(s->frame_gpa);
+         }
+     }
+     return aot_combine_t2_page_hashes(rp, hashes);
+@@ -4026,7 +4026,7 @@
+         if (i == 0 && have_page0_hash)
+             h = page0_hash;
+         else if (aot_cache)
+-            h = aot_hash_frame_cached(aot_cache, fr, ram_at(fr));
++            h = code_frame_hash(fr);
+         else
+             h = aot_hash_page(ram_at(fr));
+         u8 t = aot_priority_lookup(h);
+@@ -4230,9 +4230,9 @@
+     u32 pic_cnt;
+     bool par_overflow;
+ 
+-    // Guest read-bytes snapshot for remember_reads()
++    // What the block read of its frame, as in remember_reads()
+     u16 snap_off, snap_len;
+-    u8 snap_bytes[4096];
++    u64 snap_hash;
+ 
+     // AOT / Tier-2 metadata
+     bool aot_have_page_hash;
+@@ -6316,6 +6316,7 @@
+             if (key_counts_shared(key, cpl))
+                 stats.shared_found++;
+             stats.par_fast_hits++;
++            last_block = hit;
+             out->arm = tr_cc_va(cc_base + hblocks[hit - 1].entry_word);
+             out->frames[0] = hblocks[hit - 1].frame[0];
+             out->frames[1] = hb_next_page_frame(&hblocks[hit - 1]);
+@@ -6461,7 +6462,7 @@
+ 
+     // ---- Lock-Free Persistent AOT Fast Path (mmap disk + lock-free stage table + seqlock frame hash) ----
+     if (tr_aot_active && aot_cache && ps->have_gpa0 && ps->frame0 < cfg.ram_size) {
+-        ps->aot_page_hash = aot_hash_frame_cached(aot_cache, ps->frame0, ram_at(ps->frame0));
++        ps->aot_page_hash = code_frame_hash(ps->frame0);
+         ps->aot_have_page_hash = true;
+         AotKey akey = {
+             .page_hash = ps->aot_page_hash,
+@@ -6504,7 +6505,7 @@
+                     if (aview.read_bytes > 0 && (u32)aview.read_off + aview.read_bytes <= 4096U) {
+                         ps->snap_off = aview.read_off;
+                         ps->snap_len = aview.read_bytes;
+-                        memcpy(ps->snap_bytes, ram_at(ps->frame0 + aview.read_off), aview.read_bytes);
++                        ps->snap_hash = read_hash_of(ps->frame0, ps->snap_off, ps->snap_len);
+                     }
+                     ps->t2_has_loop = (aview.t2_patch_word_off != AOT_NO_PATCH_WORD);
+                     ps->t2_patch_off = ps->t2_has_loop ? aview.t2_patch_word_off : ~0U;
+@@ -6765,7 +6766,7 @@
+         if (hi > lo && hi - lo <= 4096ULL) {
+             ps->snap_off = (u16)(lo & 0xfffULL);
+             ps->snap_len = (u16)(hi - lo);
+-            memcpy(ps->snap_bytes, ram_at(ps->frame0 + ps->snap_off), ps->snap_len);
++            ps->snap_hash = read_hash_of(ps->frame0, ps->snap_off, ps->snap_len);
+         }
+     }
+     ps->res_kind = PAR_RES_COLD;
+@@ -6823,6 +6824,7 @@
+         stats.par_dups++;
+         if (key_counts_shared(key_now, ps->cpl))
+             stats.shared_found++;
++        last_block = dup;
+         out->arm = tr_cc_va(cc_base + hblocks[dup - 1].entry_word);
+         out->frames[0] = hblocks[dup - 1].frame[0];
+         out->frames[1] = hb_next_page_frame(&hblocks[dup - 1]);
+@@ -7069,14 +7071,9 @@
+     hb->t2_patch_word = (ps->t2_has_loop && ps->t2_patch_off != ~0U) ? (hb->entry_word + ps->t2_patch_off) : ~0U;
+     hb->on_frame = hb->on_page = hb->on_view = true;
+     if (!cfg.no_reuse && hb->frame[1] == ~0ULL && hb->frame[2] == ~0ULL && ps->frame0 < cfg.ram_size && ps->snap_len > 0) {
+-        u32 end = cur_part ? READ_COPY_BYTES : READ_COPY_BYTES / 2;
+-        if (read_copied[cur_part] + ps->snap_len <= end) {
+-            memcpy(read_copies + read_copied[cur_part], ps->snap_bytes, ps->snap_len);
+-            hb->read_copy = read_copied[cur_part];
+-            hb->read_off = ps->snap_off;
+-            hb->read_bytes = ps->snap_len;
+-            read_copied[cur_part] += ps->snap_len;
+-        }
++        hb->read_off = ps->snap_off;
++        hb->read_bytes = ps->snap_len;
++        hb->read_hash = ps->snap_hash;
+     }
+ 
+     link_block(idx);
+@@ -7118,6 +7115,7 @@
+                             (u32)key_now, (u8)ps->cpl, ps->compat, t2_ep);
+     }
+ 
++    last_block = idx + 1;
+     ps->pub_idx = idx;
+     ps->pub_part = (u32)cur_part;
+     ps->pub_slot = alloc_slot;
+@@ -7362,7 +7360,7 @@
+     u64 aot_page_hash = 0;
+     bool aot_have_page_hash = false;
+     if (tr_aot_active && aot_cache && !single && !hot_smc && have_gpa0 && res.frames[0] < cfg.ram_size && !cfg.profile_compile_inputs) {
+-        aot_page_hash = aot_hash_frame_cached(aot_cache, res.frames[0], ram_at(res.frames[0]));
++        aot_page_hash = code_frame_hash(res.frames[0]);
+         aot_have_page_hash = true;
+         AotKey akey = {
+             .page_hash = aot_page_hash,
+@@ -9269,8 +9267,8 @@
+     }
+ }
+ 
+-// Read-only profiler helper: fetch original x86 bytes of a block even after the guest process
+-// has exited and Windows has torn down its CR3 page tables (uses read_copies or HostBlock.frame[]).
++// Read-only profiler helper: fetch original x86 bytes of a block even after the guest process has exited and Windows has torn down
++// its CR3 page tables, as long as its frame still holds them.
+ size_t tr_profile_read_block_x86(uint32_t tbl_idx, bool priv_part, bool is_t2,
+                                  uint64_t rip, uint8_t *dst, size_t max_len) {
+     if (!dst || max_len == 0 || !hblocks)
+@@ -9287,19 +9285,8 @@
+     if (hidx >= (u32)(BLOCKS_MAX + BLOCKS_MAX_PRIV))
+         return 0;
+     const HostBlock *hb = &hblocks[hidx];
+-    if (hb->read_bytes > 0 && read_copies && hb->rip <= rip) {
+-        u64 delta = rip - hb->rip;
+-        u32 base_off = (u32)(hb->rip & 0xfffu);
+-        if (delta < hb->read_bytes && base_off >= hb->read_off) {
+-            u32 rc_delta = (base_off - hb->read_off) + (u32)delta;
+-            if (rc_delta < hb->read_bytes) {
+-                size_t avail = (size_t)(hb->read_bytes - rc_delta);
+-                if (avail > max_len) avail = max_len;
+-                memcpy(dst, read_copies + hb->read_copy + rc_delta, avail);
+-                return avail;
+-            }
+-        }
+-    }
++    if (hb->read_bytes && read_hash_of(hb->frame[0], hb->read_off, hb->read_bytes) != hb->read_hash)
++        return 0;
+     if (hb->frame[0] != ~0ULL && cfg.ram) {
+         size_t done = 0;
+         u64 host_ram_bytes = cfg.ram_below_4g ? (cfg.ram_size - ((1ULL << 32) - cfg.ram_below_4g)) : cfg.ram_size;
+@@ -9334,6 +9321,22 @@
+     return 0;
+ }
+ 
++// Which build this code is from: LC_UUID, which the linker makes from the contents. Translations that another build saved are
++// not used, even when nobody raised AOT_EMITTER_EPOCH.
++static u64 own_build_id(void) {
++    Dl_info at;
++    if (!dladdr((const void *)own_build_id, &at) || !at.dli_fbase) return 0;
++    const struct mach_header_64 *mh = at.dli_fbase;
++    const struct load_command *lc = (const void *)(mh + 1);
++    for (u32 i = 0; i < mh->ncmds; i++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
++        if (lc->cmd != LC_UUID) continue;
++        u64 half[2];
++        memcpy(half, ((const struct uuid_command *)lc)->uuid, sizeof half);
++        return half[0] ^ half[1];
++    }
++    return 0;
++}
++
+ void tr_init(const TrConfig *config) {
+     const char *no_dag = getenv("LC_HVDBT_NO_NATIVE_DAG");
+     native_dag = !(no_dag && !strcmp(no_dag, "1"));
+@@ -9425,6 +9428,7 @@
+     p0_ring_enabled = !(no_ring && !strcmp(no_ring, "1")) && cc_limit >= CC_SIZE;
+     p0_cur_slot = 0;
+     p0_gen_seq = 1;
++    last_block = 0;
+     p0_ring_need_evict = false;
+     p0_ring_evictions = 0;
+     for (u32 s = 0; s < P0_SLOTS; s++) {
+@@ -9482,13 +9486,12 @@
+     free(uframe_priv_rips);
+     uframe_priv_rips = calloc(UFRAME_PRIV_CAP, sizeof(u64));
+     dead_slots = calloc(DEAD_SLOTS, sizeof(u32));
+-    read_copies = mmap(NULL, READ_COPY_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+     page_head = calloc(PAGE_HEADS, sizeof(u32));
+     aot_priority_init_from_env();
+     t2_init(&cfg, ctx_ptr, cc_base);
+     tr_profile_init_mem(cfg.priv, cfg.ram, cfg.ram_size, cfg.ram_below_4g, ctx_ptr, NULL);
+ 
+-    // Optional persistent AOT code cache (default OFF unless LC_HVDBT_AOT_CACHE=<path>).
++    // Optional AOT code cache (default OFF unless LC_HVDBT_AOT_CACHE=<path>, or =memory to keep it only for this run).
+     if (aot_cache) {
+         aot_close(aot_cache, true);
+         aot_cache = NULL;
+@@ -9510,7 +9513,7 @@
+             if (mb >= 1 && mb <= 4096)
+                 max_bytes = (u64)mb << 20;
+         }
+-        u64 stamp = (stamp_s && stamp_s[0]) ? strtoull(stamp_s, NULL, 0) : 0ULL;
++        u64 stamp = (stamp_s && stamp_s[0]) ? strtoull(stamp_s, NULL, 0) : own_build_id();
+         aot_eager_link = !(no_eager && !strcmp(no_eager, "1"));
+         // Unlike the guest AVX state, these choices are fixed after init.
+         // Hash them separately from the caller-provided build stamp so a
+@@ -9532,7 +9535,7 @@
+         aot_stubs.va[AOT_STUB_REP_STOS] = PRIV_VA + OFF_STUBS + STUB_OFF_REP_STOS;
+         aot_stubs.va[AOT_STUB_REP_PAGE_MOVS] = PRIV_VA + OFF_STUBS + STUB_OFF_REP_PAGE_MOVS;
+         aot_stubs.va[AOT_STUB_REP_PAGE_STOS] = PRIV_VA + OFF_STUBS + STUB_OFF_REP_PAGE_STOS;
+-        aot_cache = aot_open(aot_path, aot_abi_hash, max_bytes);
++        aot_cache = aot_open(strcmp(aot_path, "memory") ? aot_path : NULL, aot_abi_hash, max_bytes);
+         tr_aot_active = (aot_cache != NULL);
+         if (tr_aot_active && !aot_atexit_registered) {
+             atexit(tr_aot_atexit_flush);
+@@ -9852,6 +9855,9 @@
+ 
+ // The block holding a code cache word. Blocks only grow upward within each slot/part, so each slice is sorted.
+ static HostBlock *block_at(u32 word) {
++    // The search below touches a dozen cold cache lines with the translator lock held, and most calls are for the block just returned.
++    if (last_block && hblocks[last_block - 1].entry_word == word)
++        return &hblocks[last_block - 1];
+     if (word >= CC_PART2_WORD) {
+         u32 first = BLOCK_BASE(1), lo = first, hi = first + hblock_count[1];
+         while (lo < hi) {
+@@ -10656,6 +10662,7 @@
+ 
+ void tr_flush_parked(bool everything) {
+     __atomic_fetch_add(&tr_flush_gen, 1ULL, __ATOMIC_RELEASE);
++    last_block = 0;
+     bool ring_evict = p0_ring_enabled && p0_ring_need_evict;
+     if (ring_evict) {
+         // Part 0 4-slot ring wrap: recycle ONLY the oldest 61 MiB slot (25%), keeping 3 newest slots (183 MiB) + live T2 hot loops!
+@@ -10744,7 +10751,6 @@
+             cc_cursor[1] = cc_base + CC_PART2_WORD;
+             hblock_count[1] = 0;
+             pc_map_used[1] = (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap);
+-            read_copied[1] = READ_COPY_BYTES / 2;
+             __atomic_store_n(&ctx_ptr->block_count_private, 0ULL, __ATOMIC_RELEASE);
+             cc_t2_cursor[1] = cc_base + CC_T2_WORD1;
+             t2_block_cnt[1] = 0;
+@@ -10858,7 +10864,6 @@
+     cc_cursor[1] = cc_base + CC_PART2_WORD;
+     hblock_count[1] = 0;
+     pc_map_used[1] = (OFF_PCMAP2 - OFF_PCMAP) / sizeof(PcMap);
+-    read_copied[1] = READ_COPY_BYTES / 2;
+     __atomic_store_n(&ctx_ptr->block_count_private, 0ULL, __ATOMIC_RELEASE);
+     cc_t2_cursor[1] = cc_base + CC_T2_WORD1;
+     t2_block_cnt[1] = 0;
+@@ -10871,7 +10876,6 @@
+         cc_cursor[0] = cc_base;
+         hblock_count[0] = 0;
+         pc_map_used[0] = 0;
+-        read_copied[0] = 1;
+         __atomic_store_n(&ctx_ptr->block_count, 0ULL, __ATOMIC_RELEASE);
+         p0_cur_slot = 0;
+         p0_gen_seq = 1;
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/CEngine/x86_decode.c b/src/engine/Sources/CEngine/x86_decode.c
+--- a/src/engine/Sources/CEngine/x86_decode.c	2026-12-22 06:03:32
++++ b/src/engine/Sources/CEngine/x86_decode.c	2026-12-23 03:36:24
+@@ -492,8 +492,10 @@
+             in->memop = true;
+         } else if (opc == 0xCC) {
+             in->op = OP_INT3;
++            in->reads = F_ARITH; // the handler sees them in its frame
+         } else if (opc == 0xCD) {
+             in->op = OP_INT;
++            in->reads = F_ARITH;
+             in->imm = *p++;
+         } else if (opc == 0xCF) {
+             in->op = OP_IRET;
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/Engine/SMPGuest.swift b/src/engine/Sources/Engine/SMPGuest.swift
+--- a/src/engine/Sources/Engine/SMPGuest.swift	2026-12-22 05:07:57
++++ b/src/engine/Sources/Engine/SMPGuest.swift	2026-12-23 01:38:59
+@@ -2,7 +2,7 @@
+ import Foundation
+ 
+ /// Several vCPUs in one VM running `Tests/x86/kernel/smp.c`, each on its own thread. Every vCPU starts at the image's entry in long mode: no INIT or SIPI, those stay with
+-/// whatever owns the machine. The machine gives each vCPU a console (0xE9), an exit port (0xF4), the vCPU count (0xF5), whether EnTSO is on (0xF6), and IPIs.
++/// whatever owns the machine. The machine gives each vCPU a console (0xE9), an exit port (0xF4), the vCPU count (0xF5), whether EnTSO is on (0xF6), the number in ENGINE_TEST (0xF7), and IPIs.
+ public final class SMPGuest: @unchecked Sendable {
+     private var cpus: [SMPCPU] = []
+     private let options: EngineOptions
+@@ -48,6 +48,10 @@
+             ctx.pointee.seg_sel.1 = 0x08
+             ctx.pointee.seg_sel.2 = 0x10
+             ctx.pointee.rflags_sys = 2
++            if ProcessInfo.processInfo.environment["ENGINE_AVX"] != nil {  // no XSETBV without QEMU
++                ctx.pointee.cr4 |= 1 << 18
++                ctx.pointee.xcr0 = 7
++            }
+             ctx.pointee.x.7 = options.ramBytes
+             ctx.pointee.x.6 = UInt64(engine.cpuIndex)
+         }
+@@ -63,7 +67,7 @@
+         }
+         let boxes = (1..<max(count, 1)).map { _ in Box() }
+         for (i, box) in boxes.enumerated() {
+-            Thread.detachNewThread { [self] in
++            let thread = Thread { [self] in
+                 defer { box.finished.signal() }
+                 pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+                 do {
+@@ -78,6 +82,8 @@
+                 }
+                 _ = self
+             }
++            thread.stackSize = 4 << 20  // a loop can be translated on this thread, which takes over 512 KB
++            thread.start()
+         }
+         for _ in boxes { created.wait() }
+         for box in boxes {
+@@ -191,6 +197,7 @@
+         switch port {
+         case 0xF5: return guest.vcpuCount
+         case 0xF6: return guest.tsoOn ? 1 : 0
++        case 0xF7: return UInt32(ProcessInfo.processInfo.environment["ENGINE_TEST"] ?? "") ?? 0
+         default: return 0xFFFF_FFFF
+         }
+     }
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/engine-run/HybridHarness.swift b/src/engine/Sources/engine-run/HybridHarness.swift
+--- a/src/engine/Sources/engine-run/HybridHarness.swift	2026-12-22 05:07:57
++++ b/src/engine/Sources/engine-run/HybridHarness.swift	2026-12-23 01:38:59
+@@ -18,6 +18,7 @@
+     var deviceWrites: UInt64 = 0
+     var pendingVector = false
+     var acks = 0
++    var stopWithAck = false, stoppedWithAck = false
+     var slept: UInt64 = 0
+     var portsSeen: [String] = []
+     var icrSeen: [UInt64] = []
+@@ -42,6 +43,11 @@
+             pendingVector = true
+             engine_set_irq_line(handle, true)
+             engine_kick(handle)
++        case 23:
++            stopWithAck = true
++            pendingVector = true
++            engine_set_irq_line(handle, true)
++            engine_kick(handle)
+         case 5:
+             if acks != 0 { failed = "acknowledged an interrupt with IF clear" }
+         case 6:
+@@ -256,6 +262,11 @@
+                 if !h.pendingVector { return -1 }
+                 h.pendingVector = false
+                 h.acks += 1
++                if h.stopWithAck {
++                    h.stopWithAck = false
++                    h.stoppedWithAck = true
++                    engine_request_boundary(h.handle)
++                }
+                 return 0x40
+             },
+             has_interrupt_waiting: { _ in HybridHarness.current!.pendingVector },
+@@ -316,6 +327,10 @@
+             case ENGINE_RUN_BOUNDARY:
+                 boundaries += 1
+                 engine_get_state(handle, &s)
++                if stoppedWithAck {
++                    stoppedWithAck = false
++                    if s.rflags & 0x200 != 0 { failed = "a stop came between taking an interrupt and its handler" }
++                }
+                 engine_set_state(handle, &s)
+             case ENGINE_RUN_EXIT:
+                 if let failed {
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Sources/engine-run/main.swift b/src/engine/Sources/engine-run/main.swift
+--- a/src/engine/Sources/engine-run/main.swift	2026-12-22 05:07:57
++++ b/src/engine/Sources/engine-run/main.swift	2026-12-23 01:38:59
+@@ -30,6 +30,7 @@
+     if arguments[1] == "--smp" {  // engine-run --smp <vCPUs> <image>
+         let image = try MachOImage(bytes: [UInt8](Data(contentsOf: URL(fileURLWithPath: arguments[3]))))
+         var smpOptions = EngineOptions()
++        smpOptions.preciseFlags = ProcessInfo.processInfo.environment["ENGINE_FAST_FLAGS"] == nil  // with exact flags no loop is ever translated a second time
+         smpOptions.useTSO = ProcessInfo.processInfo.environment["ENGINE_NO_TSO"] == nil
+         smpOptions.codeCacheBytes = UInt64(ProcessInfo.processInfo.environment["ENGINE_CC_BYTES"] ?? "") ?? 0
+         exit(try SMPGuest(options: smpOptions, count: UInt32(arguments[2]) ?? 2).run(image: image))
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/diff-kernel-transitions.py b/src/engine/Tests/diff-kernel-transitions.py
+--- a/src/engine/Tests/diff-kernel-transitions.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/diff-kernel-transitions.py	2026-12-23 03:43:24
+@@ -21,7 +21,7 @@
+         subprocess.run(['python3', str(here/'x86/compat/link32.py'), '0xF0000',
+                         str(work/'boot.bin'), str(work/'boot.o')], check=True)
+         for fixture in ('descriptor-widths', 'kernel-far-jumps', 'kernel-far-null-stack',
+-                        'irq-shadow-fallback'):
++                        'kernel-far-lost-stack', 'irq-shadow-fallback'):
+             subprocess.run(['zsh', str(here/'build-cross-key-jumps.sh'),
+                             str(work), fixture], check=True)
+             subprocess.run(['python3', str(here/'x86/compat/mkqemu.py'),
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/run-all.sh b/src/engine/Tests/run-all.sh
+--- a/src/engine/Tests/run-all.sh	2026-12-22 15:40:17
++++ b/src/engine/Tests/run-all.sh	2026-12-23 06:51:56
+@@ -18,6 +18,13 @@
+     fail=1
+ fi
+ rm -f "$policy/hlt-poll"
++if clang -O2 -I"$here/../Sources/CEngine" -I"$here/../Sources/CEngine/include" "$here/test-aot-memory.c" -o "$policy/aot-memory" && "$policy/aot-memory"; then
++    echo "pass saved translations without a file"
++else
++    echo "FAIL saved translations without a file"
++    fail=1
++fi
++rm -f "$policy/aot-memory"
+ if clang -O2 -Wall -Wextra -Werror "$here/compat-segment-policy.c" -o "$policy/check" && "$policy/check"; then
+     echo "pass supervisor/user segment policies"
+ else
+@@ -169,6 +176,7 @@
+     fail=1
+ fi
+ ENGINE_TZCNT=1 "$engine" --kernel-capi "$images/compat" >/dev/null 2>&1 && echo "pass compat through the C API" || { echo "FAIL compat through the C API"; fail=1; }
++python3 "$here/test-aot-build-stamp.py" "$engine" "$images/t_sanity" && echo "pass saved translations of another build" || { echo "FAIL saved translations of another build"; fail=1; }
+ python3 "$here/test-t2-compat.py" && echo "pass legacy32 compat Tier-2" || { echo "FAIL legacy32 compat Tier-2"; fail=1; }
+ python3 "$here/test-wow64-compat-r8-r15.py" && echo "pass wow64 compat R8-R15 preservation" || { echo "FAIL wow64 compat R8-R15 preservation"; fail=1; }
+ python3 "$here/test-wow64-t2-borrow-gpr.py" && echo "pass wow64 Tier-2 borrowed GPR & x87 RNE" || { echo "FAIL wow64 Tier-2 borrowed GPR & x87 RNE"; fail=1; }
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-aot-build-stamp.py b/src/engine/Tests/test-aot-build-stamp.py
+--- a/src/engine/Tests/test-aot-build-stamp.py	1970-01-01 05:00:00
++++ b/src/engine/Tests/test-aot-build-stamp.py	2026-12-22 23:54:24
+@@ -0,0 +1,30 @@
++#!/usr/bin/env python3
++"""Saved translations belong to one build: another build must not run them, even when nobody raised AOT_EMITTER_EPOCH.
++   test-aot-build-stamp.py [ENGINE_RUN IMAGE]"""
++import os, pathlib, re, struct, subprocess, sys, tempfile
++here = pathlib.Path(__file__).resolve().parent.parent
++run, image = map(pathlib.Path, sys.argv[1:3]) if len(sys.argv) > 2 else (here/'.build/release/engine-run', here/'.build/images/t_sanity')
++
++def uuid_at(data):                       # offset of the 16 bytes of LC_UUID in a thin 64-bit Mach-O file
++    count, at = struct.unpack_from('<I', data, 16)[0], 32
++    for _ in range(count):
++        kind, size = struct.unpack_from('<II', data, at)
++        if kind == 0x1b: return at + 8
++        at += size
++    sys.exit('no LC_UUID')
++
++with tempfile.TemporaryDirectory() as work:
++    work = pathlib.Path(work); cache = work/'x.aot'; rights = work/'rights.plist'; other = work/'engine-run'
++    rights.write_bytes(subprocess.run(['codesign', '-d', '--entitlements', '-', '--xml', run], capture_output=True, check=True).stdout)
++    data = bytearray(run.read_bytes()); at = uuid_at(data); data[at] ^= 0xff
++    other.write_bytes(data); other.chmod(0o755)
++    subprocess.run(['codesign', '-f', '-s', '-', '--entitlements', rights, other], check=True, capture_output=True)
++
++    def key(program):                    # the key in the header of the file after a run of this program
++        subprocess.run([program, image], env={**os.environ, 'LC_HVDBT_AOT_CACHE': str(cache), 'ENGINE_ALARM': '60'}, capture_output=True, timeout=70) # its exit code belongs to the image
++        return cache.read_bytes()[:32].hex(' ') if cache.exists() else sys.exit('no file with translations was written')
++    first, again, second = key(run), key(run), key(other)
++print(first, again, second, sep='\n')
++if first != again: sys.exit('FAIL [aot-build-stamp]: the same build does not take its own file')
++if first == second: sys.exit('FAIL [aot-build-stamp]: another build takes the file')
++print('PASS [aot-build-stamp]')
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-aot-frame.c b/src/engine/Tests/test-aot-frame.c
+--- a/src/engine/Tests/test-aot-frame.c	2026-12-22 05:07:57
++++ b/src/engine/Tests/test-aot-frame.c	2026-12-23 03:36:24
+@@ -9,9 +9,9 @@
+     AotCache *hot = aot_open("/dev/null", 1, 4096);
+     assert(hot && !hot->frame_cache);
+     uint8_t append[4096] = {0};
+-    uint64_t first = aot_hash_frame_cached(hot, 0, append);
++    uint64_t first = aot_hash_frame_cached(hot, 0, append, NULL);
+     append[4095] = 42;
+-    assert(aot_hash_frame_cached(hot, 0, append) != first);
++    assert(aot_hash_frame_cached(hot, 0, append, NULL) != first);
+     aot_close(hot, false);
+     unsetenv("LC_HVDBT_HOT_SMC");
+ 
+@@ -29,23 +29,36 @@
+     aot_invalidate_frame_hash(&c, other + 4);
+     assert(!aot_try_publish_frame_hash(&c, e, seq, other, old));
+     page[0] = 1;
+-    assert(aot_hash_frame_cached(&c, 0, page) == aot_hash_page(page));
++    assert(aot_hash_frame_cached(&c, 0, page, NULL) == aot_hash_page(page));
+ 
+     // Same race on a collision. The unrelated frame must still be a hit.
+     seq = e->seq;
+     aot_invalidate_frame_hash(&c, other);
+     assert(!aot_try_publish_frame_hash(&c, e, seq, other, old));
+     uint64_t hits = c.stats.page_hash_cache_hits;
+-    assert(aot_hash_frame_cached(&c, 0, page) == aot_hash_page(page));
++    assert(aot_hash_frame_cached(&c, 0, page, NULL) == aot_hash_page(page));
+     assert(c.stats.page_hash_cache_hits == hits + 1);
+ 
+     // A delayed publication cannot replace a newer record for the same frame.
+     seq = e->seq;
+     aot_invalidate_frame_hash(&c, 0);
+     page[0] = 2;
+-    uint64_t fresh = aot_hash_frame_cached(&c, 0, page);
++    uint64_t fresh = aot_hash_frame_cached(&c, 0, page, NULL);
+     assert(!aot_try_publish_frame_hash(&c, e, seq, 0, old));
+-    assert(fresh == aot_hash_page(page) && aot_hash_frame_cached(&c, 0, page) == fresh);
++    assert(fresh == aot_hash_page(page) && aot_hash_frame_cached(&c, 0, page, NULL) == fresh);
++
++    // A store: the monitor drops the mark and invalidates first, the bytes change later. A miss in between must not be kept.
++    uint8_t info = PI_CODE;
++    assert(aot_hash_frame_cached(&c, 0, page, &info) == fresh);
++    info = 0;
++    aot_invalidate_frame_hash(&c, 0);
++    assert(aot_hash_frame_cached(&c, 0, page, &info) == fresh);
++    page[0] = 3;
++    info = PI_CODE;
++    assert(aot_hash_frame_cached(&c, 0, page, &info) == aot_hash_page(page));
++    hits = c.stats.page_hash_cache_hits;
++    assert(aot_hash_frame_cached(&c, 0, page, &info) == aot_hash_page(page));
++    assert(c.stats.page_hash_cache_hits == hits + 1);
+ 
+     // Global clear fences even a miss whose slot has never been used.
+     AotFrameHashEntry *empty = &c.frame_cache[aot_frame_slot(4096)];
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-aot-memory.c b/src/engine/Tests/test-aot-memory.c
+--- a/src/engine/Tests/test-aot-memory.c	1970-01-01 05:00:00
++++ b/src/engine/Tests/test-aot-memory.c	2026-12-23 06:51:56
+@@ -0,0 +1,32 @@
++// Saved translations without a file: a run finds its own again, also after they moved to the temporary file. Build like test-aot-frame.c.
++#include "../Sources/CEngine/aot_cache.c"
++#include <assert.h>
++
++#define BLOCKS 60000U // of 864 bytes: many chunks
++
++// Takes the blocks out of the cache, or records them. Returns how many were there.
++static uint32_t use(AotCache *c) {
++    uint32_t hits = 0;
++    for (uint32_t i = 0; i < BLOCKS; i++) {
++        uint32_t code[200];
++        AotBlockView found, block = {.key = {.page_hash = i + 1U, .abi_hash = 7}, .code = code, .code_words = 200, .t2_patch_word_off = AOT_NO_PATCH_WORD};
++        for (uint32_t w = 0; w < 200; w++) code[w] = i * 1000U + w;
++        if (aot_lookup(c, &block.key, &found)) {
++            assert(found.code_words == 200 && !memcmp(found.code, code, sizeof code));
++            hits++;
++        } else assert(aot_record(c, &block));
++    }
++    return hits;
++}
++
++int main(void) {
++    assert(!aot_open("", 7, 0));
++    AotCache *c = aot_open(NULL, 7, 0);
++    assert(c && use(c) == 0);
++    aot_async_save_worker(c);
++    assert(c->arena_file && c->dirty_since_save == 0);
++    assert(use(c) == BLOCKS);
++    assert(!aot_save(c));
++    aot_close(c, true);
++    puts("PASS saved translations without a file");
++}
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-hot-loops.py b/src/engine/Tests/test-hot-loops.py
+--- a/src/engine/Tests/test-hot-loops.py	1970-01-01 05:00:00
++++ b/src/engine/Tests/test-hot-loops.py	2026-12-23 01:38:59
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++"""test-hot-loops.py ENGINE-RUN IMAGE [NAME=VALUE ...] : hot user loops while another CPU takes their pages away, see x86/kernel/hot.c.
++
++The settings go to the engine. A loop only says something if tier 2 took it and used what the loop is there for, so that is checked in the engine's statistics.
++Three parts of tier 2 are off unless their switch is 0, because these loops go wrong with them: LC_HVDBT_T2_NO_STK_PROMO=0, LC_HVDBT_T2_NO_IV_FOLD=0 and
++LC_HVDBT_T2_NO_LICM=0 show it.
++"""
++import os, re, subprocess, sys
++
++# What each loop, by its number, must have used. In brackets: only while that switch is 0.
++LOOPS = ('stack64 promoted stk_promo[STK_PROMO]', 'stack32 promoted stk_promo[STK_PROMO]', 'array64 promoted iv_fold[IV_FOLD]', 'array32 promoted iv_fold[IV_FOLD]',
++         'twoarrays promoted', 'copyymm promoted', 'ymm4 res_ymm', 'ymm8 wide_ymm', 'x87 x87_res', 'x87_32 x87_res', 'invariant64 licm_ptr[LICM]', 'invariant32 licm_ptr[LICM]',
++         'constant licm_ad[LICM]', 'call64 inline', 'call32 inline', 'callptr ic_direct', 'calllocal', 'twopages', 'carry promoted', 'othersslot promoted', 'fork')
++engine, image, settings = sys.argv[1], sys.argv[2], dict(a.split('=', 1) for a in sys.argv[3:])
++failed = 0
++for number, line in enumerate(LOOPS):
++    name, *features = line.split()
++    env = dict(os.environ, ENGINE_FAST_FLAGS='1', ENGINE_AVX='1', ENGINE_ALARM='60', ENGINE_TEST=str(number), LC_HVDBT_NO_AOT='1', LC_HVDBT_T2_LOG='1', LC_HVDBT_T2_STATS='1')
++    if name == 'fork':  # with a small code cache, so that it is cleared all the time
++        env.update(ENGINE_CC_BYTES='2000000')
++    env.update(settings)
++    why = []
++    for attempt in range(3):  # whether tier 2 gets to a loop in time depends on the load of the Mac; a wrong result fails at once
++        run = subprocess.run([engine, '--smp', '8' if name == 'fork' else '3', image], env=env, capture_output=True, text=True)
++        summary = re.search(r'\[hvdbt-t2-summary\](.*)', run.stderr)
++        used = dict(re.findall(r'(\w+)=(\d+)', summary[1])) if summary else {}
++        if run.returncode or f'loop {name}\n' not in run.stdout:
++            why = [l.strip() for l in run.stdout.splitlines() if re.search(r'difference|: [1-9]\d*$|unexpected|fault', l) and 'page faults' not in l and 'moves' not in l] or [f'exit {run.returncode}']
++            break
++        missing = [f for f in features if used.get(f.split('[')[0], '0') == '0' and not ('[' in f and settings.get('LC_HVDBT_T2_NO_' + f.split('[')[1][:-1]) != '0')]
++        why = ['did not use ' + ', '.join(f.split('[')[0] for f in missing)] if missing else []
++        if not why:
++            break
++    print(('FAIL  ' + name + ': ' + '; '.join(why[:3])) if why else 'pass  ' + name, flush=True)
++    failed += bool(why)
++sys.exit(failed != 0)
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-hvdbt-b1-b10.py b/src/engine/Tests/test-hvdbt-b1-b10.py
+--- a/src/engine/Tests/test-hvdbt-b1-b10.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-hvdbt-b1-b10.py	2026-12-23 03:36:24
+@@ -37,6 +37,9 @@
+ import tempfile
+ from pathlib import Path
+ 
++# These tests also cover the optimizations that are off by default (see t2_init in tier2.c).
++T2_ALL = {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_NO_STK_PROMO': '0', 'LC_HVDBT_T2_NO_LICM': '0', 'LC_HVDBT_T2_NO_IV_FOLD': '0'}
++
+ GUEST_S = r"""
+ .code64
+ .globl _start
+@@ -1696,11 +1699,11 @@
+ 
+         # 1) Default FAST_FLAGS + T2 eager (native AFP)
+         _, t2_err = run_mode(exe, guest_bin, 't2-eager-afp', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_T2_STATS': '1', 'LC_HVDBT_NO_AOT': '1',
++            **T2_ALL, 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_T2_STATS': '1', 'LC_HVDBT_NO_AOT': '1',
+         })
+         # 2) Simulated Apple M1 (!tr_fpcr_merges_scalar) + T2 eager
+         run_mode(exe, guest_bin, 't2-eager-no-afp-m1', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AFP': '1', 'LC_HVDBT_NO_AOT': '1',
++            **T2_ALL, 'LC_HVDBT_NO_AFP': '1', 'LC_HVDBT_NO_AOT': '1',
+         })
+         # 3) Precise flags + T1 only
+         run_mode(exe, guest_bin, 't1-precise', {
+@@ -1708,7 +1711,7 @@
+         })
+         # 4) Verify fast_decode_scalar bit-exact match with decode_inner
+         run_mode(exe, guest_bin, 'verify-fast-scalar', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_VERIFY_FAST_SCALAR': '1', 'LC_HVDBT_NO_AOT': '1',
++            **T2_ALL, 'LC_HVDBT_VERIFY_FAST_SCALAR': '1', 'LC_HVDBT_NO_AOT': '1',
+         })
+         # 5) Tier-1 only (fast flags, no T2 -> directly exercises Tier-1 peeled YMM8..15 loop pinning)
+         run_mode(exe, guest_bin, 't1-fast-no-t2', {
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-hvdbt-wave2.py b/src/engine/Tests/test-hvdbt-wave2.py
+--- a/src/engine/Tests/test-hvdbt-wave2.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-hvdbt-wave2.py	2026-12-23 03:36:24
+@@ -14,6 +14,9 @@
+ import tempfile
+ from pathlib import Path
+ 
++# These tests also cover the optimizations that are off by default (see t2_init in tier2.c).
++T2_ALL = {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_NO_STK_PROMO': '0', 'LC_HVDBT_T2_NO_LICM': '0', 'LC_HVDBT_T2_NO_IV_FOLD': '0'}
++
+ GUEST_S = r"""
+ .code64
+ .globl _start
+@@ -960,18 +963,18 @@
+             'LC_HVDBT_NO_PMOVMSKB_SHRN': '1', 'LC_HVDBT_NO_CONST_PEXT': '1', 'LC_HVDBT_NO_RMIF_ADX': '1',
+         })
+         t2_on, _, _, t2_err = run_mode(exe, guest_bin, 'wave2-all-on', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_NO_AOT': '1',
++            **T2_ALL, 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_NO_AOT': '1',
+         })
+         t2_off, _, _, _ = run_mode(exe, guest_bin, 'wave2-all-off', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1',
++            **T2_ALL, 'LC_HVDBT_NO_AOT': '1',
+             'LC_HVDBT_T2_NO_BORROW64': '1', 'LC_HVDBT_NO_PMOVMSKB_SHRN': '1',
+             'LC_HVDBT_NO_CONST_PEXT': '1', 'LC_HVDBT_NO_RMIF_ADX': '1',
+         })
+         aot_cold, _, _, _ = run_mode(exe, guest_bin, 'aot-cold', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot),
++            **T2_ALL, 'LC_HVDBT_AOT_CACHE': str(aot),
+         })
+         aot_warm, _, aot_warm_out, _ = run_mode(exe, guest_bin, 'aot-warm', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot),
++            **T2_ALL, 'LC_HVDBT_AOT_CACHE': str(aot),
+         })
+ 
+         for label, got in [('wave2-all-on', t2_on), ('wave2-all-off', t2_off), ('aot-cold', aot_cold), ('aot-warm', aot_warm)]:
+@@ -1002,7 +1005,7 @@
+                 ('2.3_rmif_adx', 'w23_adx', {'LC_HVDBT_NO_RMIF_ADX': '1'}),
+                 ('2.4_const_pext', 'w24_pext', {'LC_HVDBT_NO_CONST_PEXT': '1'}),
+             ]
+-            base_env = {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1'}
++            base_env = {**T2_ALL, 'LC_HVDBT_NO_AOT': '1'}
+             on_samples = {k: [] for _, k, _ in ab_specs}
+             off_samples = {name: [] for name, _, _ in ab_specs}
+             for _ in range(5):
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-t2-compat.py b/src/engine/Tests/test-t2-compat.py
+--- a/src/engine/Tests/test-t2-compat.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-t2-compat.py	2026-12-23 03:36:24
+@@ -7,6 +7,8 @@
+ import sys
+ import tempfile
+ 
++# These tests also cover the optimizations that are off by default (see t2_init in tier2.c).
++T2_ALL = {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_NO_STK_PROMO': '0', 'LC_HVDBT_T2_NO_LICM': '0', 'LC_HVDBT_T2_NO_IV_FOLD': '0'}
+ 
+ GUEST_S = r"""
+ .code32
+@@ -916,16 +918,16 @@
+         })
+         t1_p64, _, _ = run_mode(exe, guest_bin, 't1-pair64', {'LC_HVDBT_NO_T2': '1'})
+         t2_eager, _, t2_err = run_mode(exe, guest_bin, 't2-eager', {
+-            'LC_HVDBT_T2_EAGER': '1',
++            **T2_ALL,
+             'LC_HVDBT_T2_STATS': '1',
+             'LC_HVDBT_T2_LOG': '1',
+         })
+         aot_cold, aot_cold_out, _ = run_mode(exe, guest_bin, 'aot-cold', {
+-            'LC_HVDBT_T2_EAGER': '1',
++            **T2_ALL,
+             'LC_HVDBT_AOT_CACHE': str(aot),
+         })
+         aot_warm, aot_warm_out, _ = run_mode(exe, guest_bin, 'aot-warm', {
+-            'LC_HVDBT_T2_EAGER': '1',
++            **T2_ALL,
+             'LC_HVDBT_AOT_CACHE': str(aot),
+         })
+ 
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-t2-coverage-ic.py b/src/engine/Tests/test-t2-coverage-ic.py
+--- a/src/engine/Tests/test-t2-coverage-ic.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-t2-coverage-ic.py	2026-12-23 04:39:26
+@@ -1024,7 +1024,9 @@
+     with tempfile.TemporaryDirectory(prefix='hvdbt-t2-cov-ic-') as td:
+         work = Path(td)
+         img = build_image(hv, work)
+-        base_env = {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_STATS': '1'}
++        # Tier 2 takes the three-page loop only with stack promotion, which is off by default like the two others (see t2_init in tier2.c).
++        base_env = {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_STATS': '1',
++                    'LC_HVDBT_T2_NO_STK_PROMO': '0', 'LC_HVDBT_T2_NO_LICM': '0', 'LC_HVDBT_T2_NO_IV_FOLD': '0'}
+         eager_env = {**base_env, 'LC_HVDBT_T2_EAGER': '1'}
+ 
+         rows = []
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-t2-head-bail.py b/src/engine/Tests/test-t2-head-bail.py
+--- a/src/engine/Tests/test-t2-head-bail.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-t2-head-bail.py	2026-12-23 03:36:24
+@@ -153,7 +153,8 @@
+                 if mode == "tier1":
+                     env.update(LC_HVDBT_NO_T2="1", LC_HVDBT_NO_AOT="1")
+                 else:
+-                    env.update(LC_HVDBT_T2_EAGER="1", LC_HVDBT_T2_LOG="1")
++                    # The slots and the folding are off by default (see t2_init in tier2.c).
++                    env.update(LC_HVDBT_T2_EAGER="1", LC_HVDBT_T2_LOG="1", LC_HVDBT_T2_NO_STK_PROMO="0", LC_HVDBT_T2_NO_IV_FOLD="0")
+                     if mode == "jit":
+                         env["LC_HVDBT_NO_AOT"] = "1"
+                     else:
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-t2-iv-ldp-sched.py b/src/engine/Tests/test-t2-iv-ldp-sched.py
+--- a/src/engine/Tests/test-t2-iv-ldp-sched.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-t2-iv-ldp-sched.py	2026-12-23 03:36:24
+@@ -25,6 +25,9 @@
+ import sys
+ import tempfile
+ 
++# These tests also cover the optimizations that are off by default (see t2_init in tier2.c).
++T2_ALL = {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_NO_STK_PROMO': '0', 'LC_HVDBT_T2_NO_LICM': '0', 'LC_HVDBT_T2_NO_IV_FOLD': '0'}
++
+ FLAT_BENCH_C = r'''
+ #include "flatlibc.h"
+ #include <stddef.h>
+@@ -1071,12 +1074,12 @@
+         ro_chk, _, _ = run_flat(['arch', '-x86_64', str(flatrun), str(bench_img), '0'], {}, 'rosetta')
+         fast_chk, _, fast_err = run_flat(
+             [str(engine_run), str(bench_img), '0'],
+-            {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_STATS': '1', 'LC_HVDBT_NO_AOT': '1'},
++            {'ENGINE_FAST_FLAGS': '1', **T2_ALL, 'LC_HVDBT_T2_STATS': '1', 'LC_HVDBT_NO_AOT': '1'},
+             'engine-fast-t2',
+         )
+         prec_chk, _, _ = run_flat(
+             [str(engine_run), str(bench_img), '0'],
+-            {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1'},
++            {**T2_ALL, 'LC_HVDBT_NO_AOT': '1'},
+             'engine-precise-t2',
+         )
+         if fast_chk != ro_chk:
+@@ -1096,7 +1099,7 @@
+                             'LC_HVDBT_T2_NO_LICM': '1', 'LC_HVDBT_T2_NO_SCHED': '1'}),
+         ]
+         for lbl, extra in ablation_modes:
+-            env = {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1'}
++            env = {'ENGINE_FAST_FLAGS': '1', **T2_ALL, 'LC_HVDBT_NO_AOT': '1'}
+             env.update(extra)
+             chk, _, _ = run_flat([str(engine_run), str(bench_img), '0'], env, lbl)
+             if chk != ro_chk:
+@@ -1125,7 +1128,7 @@
+                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ 
+         edge_ref, _ = run_edge(edge_exe, edge_bin, {'LC_HVDBT_NO_T2': '1', 'LC_HVDBT_NO_NATIVE_PEEP': '1', 'LC_HVDBT_FAST_FLAGS': '0', 'LC_HVDBT_NO_AOT': '1'}, 't1-precise')
+-        edge_t2, edge_err = run_edge(edge_exe, edge_bin, {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_NO_AOT': '1'}, 't2-all-on')
++        edge_t2, edge_err = run_edge(edge_exe, edge_bin, {**T2_ALL, 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_NO_AOT': '1'}, 't2-all-on')
+         if edge_t2 != edge_ref:
+             sys.stderr.write(f'FAIL [edge:t2-all-on] mismatch vs t1-precise!\nref: {edge_ref}\ngot: {edge_t2}\n{edge_err}\n')
+             return 1
+@@ -1214,7 +1217,7 @@
+             [str(engine_run), str(br_img), '0'],
+             {
+                 'ENGINE_FAST_FLAGS': '1',
+-                'LC_HVDBT_T2_EAGER': '1',
++                **T2_ALL,
+                 'LC_HVDBT_T2_LOG': '1',
+                 'LC_HVDBT_T2_STATS': '1',
+                 'LC_HVDBT_NO_AOT': '1',
+@@ -1245,16 +1248,16 @@
+             workloads = ['dot_f64', 'axpy_avx2', 'stride_sum_i64', 'copy_xor_u64', 'matvec_f32', 'sched_chain']
+             configs = [
+                 ('rosetta', ['arch', '-x86_64', str(flatrun), str(bench_img), '1'], {}),
+-                ('t2_on',   [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1'}),
++                ('t2_on',   [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', **T2_ALL, 'LC_HVDBT_NO_AOT': '1'}),
+             ]
+             if args.ablate:
+                 configs.extend([
+-                    ('all_off',    [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1',
++                    ('all_off',    [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', **T2_ALL, 'LC_HVDBT_NO_AOT': '1',
+                                     'LC_HVDBT_T2_NO_IV_FOLD': '1', 'LC_HVDBT_T2_NO_LDP': '1', 'LC_HVDBT_T2_NO_LICM': '1', 'LC_HVDBT_T2_NO_SCHED': '1'}),
+-                    ('no_iv_fold', [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1', 'LC_HVDBT_T2_NO_IV_FOLD': '1'}),
+-                    ('no_ldp',     [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1', 'LC_HVDBT_T2_NO_LDP': '1'}),
+-                    ('no_licm',    [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1', 'LC_HVDBT_T2_NO_LICM': '1'}),
+-                    ('no_sched',   [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', 'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_NO_AOT': '1', 'LC_HVDBT_T2_NO_SCHED': '1'}),
++                    ('no_iv_fold', [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', **T2_ALL, 'LC_HVDBT_NO_AOT': '1', 'LC_HVDBT_T2_NO_IV_FOLD': '1'}),
++                    ('no_ldp',     [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', **T2_ALL, 'LC_HVDBT_NO_AOT': '1', 'LC_HVDBT_T2_NO_LDP': '1'}),
++                    ('no_licm',    [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', **T2_ALL, 'LC_HVDBT_NO_AOT': '1', 'LC_HVDBT_T2_NO_LICM': '1'}),
++                    ('no_sched',   [str(engine_run), str(bench_img), '1'], {'ENGINE_FAST_FLAGS': '1', **T2_ALL, 'LC_HVDBT_NO_AOT': '1', 'LC_HVDBT_T2_NO_SCHED': '1'}),
+                 ])
+             samples = {name: {w: [] for w in workloads} for name, _, _ in configs}
+             for _ in range(args.runs):
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-t2-loop-ad-page.py b/src/engine/Tests/test-t2-loop-ad-page.py
+--- a/src/engine/Tests/test-t2-loop-ad-page.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-t2-loop-ad-page.py	2026-12-23 03:36:24
+@@ -435,8 +435,8 @@
+         env["LC_HVDBT_NO_T2"] = "1"
+     else:
+         env.update(LC_HVDBT_T2_EAGER="1", LC_HVDBT_T2_LOG="1", ENGINE_TRACE="32")
+-        if mode == "no-licm":
+-            env["LC_HVDBT_T2_NO_LICM"] = "1"
++        # All three are off by default (see t2_init in tier2.c).
++        env.update(LC_HVDBT_T2_NO_STK_PROMO="0", LC_HVDBT_T2_NO_IV_FOLD="0", LC_HVDBT_T2_NO_LICM=str(int(mode == "no-licm")))
+         if mode in ("cold", "warm"):
+             env["LC_HVDBT_AOT_CACHE"] = str(cache)
+     return env
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-t2-pending.c b/src/engine/Tests/test-t2-pending.c
+--- a/src/engine/Tests/test-t2-pending.c	2026-12-22 05:07:57
++++ b/src/engine/Tests/test-t2-pending.c	2026-12-23 03:36:24
+@@ -91,6 +91,28 @@
+     assert(!t2_limit_priority);
+ }
+ 
++// The worker looks only at the short list t2_ic_wait, so it must hold each waiting loop once, forget those that stopped waiting,
++// and leave a loop that finds no room to its samples.
++static void check_ic_wait_list(void) {
++    reset_jobs();
++    for (int round = 0; round < 3; round++) {
++        T2LoopDesc *ld = t2_t1_map_find(7);
++        t2_claim_locked(ld);
++        t2_finish_locked(ld, T2_RES_DEFER_IC);
++        assert(t2_pending_ic_cnt == 1 && t2_ic_wait_n == 1 && t2_ic_wait[0] == 7);
++    }
++    t2_on_kill(7);
++    check_counts();
++    assert(!t2_pending_ic_cnt && !t2_ic_wait_n);
++    for (u32 i = 0; i < T2_IC_WAIT_MAX; ++i) t2_ic_wait[t2_ic_wait_n++] = 1000 + i;
++    T2LoopDesc *ld = t2_t1_map_find(8);
++    t2_claim_locked(ld);
++    t2_finish_locked(ld, T2_RES_DEFER_IC);
++    assert(ld->state == T2_IDLE && !ld->has_pending_ic && !t2_pending_ic_cnt);
++    check_counts();
++    assert(!t2_ic_wait_n);
++}
++
+ static void check_sample_batches(void) {
+     t2_ctx = calloc(2, CTX_SLOT);
+     assert(t2_ctx);
+@@ -152,6 +174,7 @@
+     assert(t2_stat_ring_overrun == 1 && t2_stat_samples == T2_SAMPLE_RING);
+     assert(t2_t1_map_find(0)->hits == 0 && t2_t1_map_find(T2_SAMPLE_RING)->hits == 1);
+     t2_old_promo = false;
++    check_ic_wait_list();
+     free(t2_ctx);
+     t2_ctx = NULL;
+ }
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-t2-priority-exe.py b/src/engine/Tests/test-t2-priority-exe.py
+--- a/src/engine/Tests/test-t2-priority-exe.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-t2-priority-exe.py	2026-12-23 03:36:24
+@@ -908,7 +908,7 @@
+             trial = work / 'option.aot'
+             trial.write_bytes(baseline)
+             cfg = {**eager_env, 'LC_HVDBT_PRIORITY_PAGES': str(prio_c_file),
+-                   'LC_HVDBT_AOT_CACHE': str(trial), 'LC_HVDBT_T2_' + option: '1'}
++                   'LC_HVDBT_AOT_CACHE': str(trial), 'LC_HVDBT_T2_' + option: '0' if option == 'NO_STK_PROMO' else '1'}  # that one is off by default
+             for step in ('switch', 'warm'):
+                 label = f'{option}-{step}'
+                 check_pinned(label, cfg, step == 'warm')
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-wow64-compat-r8-r15.py b/src/engine/Tests/test-wow64-compat-r8-r15.py
+--- a/src/engine/Tests/test-wow64-compat-r8-r15.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-wow64-compat-r8-r15.py	2026-12-23 03:36:24
+@@ -12,6 +12,8 @@
+ import sys
+ import tempfile
+ 
++# These tests also cover the optimizations that are off by default (see t2_init in tier2.c).
++T2_ALL = {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_NO_STK_PROMO': '0', 'LC_HVDBT_T2_NO_LICM': '0', 'LC_HVDBT_T2_NO_IV_FOLD': '0'}
+ 
+ GUEST_S = r"""
+ .code64
+@@ -625,17 +627,17 @@
+             'LC_HVDBT_NO_AOT': '1',
+         })
+         t2_eager, _, t2_err = run_mode(exe, guest_bin, 't2-eager', {
+-            'LC_HVDBT_T2_EAGER': '1',
++            **T2_ALL,
+             'LC_HVDBT_T2_STATS': '1',
+             'LC_HVDBT_T2_LOG': '1',
+             'LC_HVDBT_NO_AOT': '1',
+         })
+         aot_cold, aot_cold_out, _ = run_mode(exe, guest_bin, 'aot-cold', {
+-            'LC_HVDBT_T2_EAGER': '1',
++            **T2_ALL,
+             'LC_HVDBT_AOT_CACHE': str(aot),
+         })
+         aot_warm, aot_warm_out, _ = run_mode(exe, guest_bin, 'aot-warm', {
+-            'LC_HVDBT_T2_EAGER': '1',
++            **T2_ALL,
+             'LC_HVDBT_AOT_CACHE': str(aot),
+         })
+ 
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/test-wow64-t2-borrow-gpr.py b/src/engine/Tests/test-wow64-t2-borrow-gpr.py
+--- a/src/engine/Tests/test-wow64-t2-borrow-gpr.py	2026-12-22 15:39:34
++++ b/src/engine/Tests/test-wow64-t2-borrow-gpr.py	2026-12-23 03:36:24
+@@ -26,6 +26,9 @@
+ import tempfile
+ from pathlib import Path
+ 
++# These tests also cover the optimizations that are off by default (see t2_init in tier2.c).
++T2_ALL = {'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_NO_STK_PROMO': '0', 'LC_HVDBT_T2_NO_LICM': '0', 'LC_HVDBT_T2_NO_IV_FOLD': '0'}
++
+ GUEST_S = r"""
+ .code64
+ .globl _start
+@@ -804,13 +807,13 @@
+             'LC_HVDBT_NO_T2': '1', 'LC_HVDBT_FAST_FLAGS': '0', 'LC_HVDBT_NO_AOT': '1',
+         })
+         t2, _, t2_err = run_mode(exe, guest_bin, 't2-eager', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_T2_STATS': '1', 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_NO_AOT': '1',
++            **T2_ALL, 'LC_HVDBT_T2_STATS': '1', 'LC_HVDBT_T2_LOG': '1', 'LC_HVDBT_NO_AOT': '1',
+         })
+         aot_cold, _, _ = run_mode(exe, guest_bin, 'aot-cold', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot),
++            **T2_ALL, 'LC_HVDBT_AOT_CACHE': str(aot),
+         })
+         aot_warm, aot_warm_out, _ = run_mode(exe, guest_bin, 'aot-warm', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot),
++            **T2_ALL, 'LC_HVDBT_AOT_CACHE': str(aot),
+         })
+ 
+         # Keep the initial image identical for each trial. In-process AOT
+@@ -820,7 +823,7 @@
+             cache = work / 'mode.aot'
+             cache.write_bytes(seed)
+             got, out, _ = run_mode(exe, guest_bin, label, {
+-                'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(cache), **options,
++                **T2_ALL, 'LC_HVDBT_AOT_CACHE': str(cache), **options,
+             })
+             count, t2_count = stat_val(out, 'loaded'), stat_val(out, 'loaded_t2')
+             valid = count > t2_count > 0 if warm else count == t2_count == 0
+@@ -854,10 +857,10 @@
+         # Only the process-wide x87 mode changes. Neither tier may
+         # reuse the code just saved by the default emitter.
+         fast, fast_out, _ = run_mode(exe, guest_bin, 'aot-switch-x87', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot), 'VAG_X87_MODE': 'fast',
++            **T2_ALL, 'LC_HVDBT_AOT_CACHE': str(aot), 'VAG_X87_MODE': 'fast',
+         })
+         fast_warm, fast_warm_out, _ = run_mode(exe, guest_bin, 'aot-fast-warm', {
+-            'LC_HVDBT_T2_EAGER': '1', 'LC_HVDBT_AOT_CACHE': str(aot), 'VAG_X87_MODE': 'fast',
++            **T2_ALL, 'LC_HVDBT_AOT_CACHE': str(aot), 'VAG_X87_MODE': 'fast',
+         })
+         # An in-process hit can reuse an entry compiled earlier this run.
+         # Only the count loaded from disk detects cross-mode contamination.
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/build-images.sh b/src/engine/Tests/x86/build-images.sh
+--- a/src/engine/Tests/x86/build-images.sh	2026-12-22 15:40:17
++++ b/src/engine/Tests/x86/build-images.sh	2026-12-23 01:38:59
+@@ -79,6 +79,11 @@
+ clang -target x86_64-apple-macos10.9 -c "$here/kernel/smpstubs.s" -o "$out/smpstubs.o"
+ ld -arch x86_64 -preload -e _kstart -no_uuid -pagezero_size 0 -segaddr __TEXT 0xFFFF800000100000 -segaddr __DATA 0xFFFF800000800000 \
+     -o "$out/smp" "$out/smpstubs.o" "$out/smp.o"
++# The same kernel with hot loops whose pages are taken away.
++clang "${kflags[@]}" -mno-implicit-float -fno-vectorize -fno-slp-vectorize -mcx16 -c "$here/kernel/hot.c" -o "$out/hot.o"
++clang -target x86_64-apple-macos10.9 -c "$here/kernel/hotstubs.s" -o "$out/hotstubs.o"
++ld -arch x86_64 -preload -e _kstart -no_uuid -pagezero_size 0 -segaddr __TEXT 0xFFFF800000100000 -segaddr __DATA 0xFFFF800000800000 \
++    -o "$out/hot" "$out/smpstubs.o" "$out/hotstubs.o" "$out/hot.o"
+ 
+ # lc-bench's arithmetic.
+ probes=$here/../probes
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/descriptor-widths.c b/src/engine/Tests/x86/kernel/descriptor-widths.c
+--- a/src/engine/Tests/x86/kernel/descriptor-widths.c	2026-12-22 05:07:57
++++ b/src/engine/Tests/x86/kernel/descriptor-widths.c	2026-12-23 03:43:24
+@@ -64,11 +64,17 @@
+     // by TCG until the Engine can represent the intervening segment state.
+     p[n++]=0xb8;word32(p+n,0);n+=4;p[n++]=0x8e;p[n++]=0xd0;
+ #endif
++#ifdef TEST_KERNEL_FAR_LOST_SS
++    p[n++]=0x0f;p[n++]=0x01;p[n++]=0x14;p[n++]=0x25;word32(p+n,0x1000c000);n+=4;
++#endif
+     p[n++]=0xff;p[n++]=0x2d;word32(p+n,0);n+=4;
+     word32(p+n,0x20000200);n+=4;p[n++]=0x18;p[n++]=0;
+     p[304]=0x0f;p[305]=0x0b; // flag failure in long mode
+     n=512;
+-#ifdef TEST_KERNEL_FAR_NULL_SS
++#ifdef TEST_KERNEL_FAR_LOST_SS
++    n+=table_op(p+n,0x15,inputs[0],false);
++#endif
++#if defined(TEST_KERNEL_FAR_NULL_SS) || defined(TEST_KERNEL_FAR_LOST_SS)
+     p[n++]=0xb8;word32(p+n,0x10);n+=4;p[n++]=0x8e;p[n++]=0xd0;
+ #endif
+     p[n++]=0x75;p[n]=(u8)(560-(n+1));n++;
+@@ -77,6 +83,12 @@
+     p[n++]=0x49;p[n++]=0x0f;p[n++]=0x85;word32(p+n,jump-(0x20000000+n+4));n+=4;
+ #endif
+     p[n++]=0xb8;word32(p+n,77);n+=4;p[n++]=0xcd;p[n++]=0x80;p[n++]=0x0f;p[n++]=0x0b;
++#ifdef TEST_KERNEL_FAR_LOST_SS
++    u64 lost=frame_alloc(),table=frame_alloc(),base=0x1000d000;
++    memcpy(phys(table),gdt,sizeof gdt);((u64 *)phys(table))[2]=0; // no entry 0x10
++    *(u16 *)phys(lost)=sizeof(gdt)-1;memcpy((u8 *)phys(lost)+2,&base,8);
++    map4k(root,0x1000c000,lost,P|W);map4k(root,0x1000d000,table,P|W);
++#endif
+     switch_to(root,0,false);user_exit_status=~0ULL;
+     enter_descriptor32(0x20000000,0x70000000-64);
+     __asm__ volatile("lgdt %0\n lidt %1"::"m"(saved_gdt),"m"(saved_idt));
+@@ -91,6 +103,9 @@
+     kprintf("PASS CPL0 LGDT/LIDT32 page-end reads, 16-bit base masking, six-byte SGDT/SIDT writes; %d failures\n",(u64)fails);
+ #ifdef TEST_KERNEL_FAR_JUMPS
+     puts_("PASS 1024 CPL0 EA/FF5 ptr16:32 compatibility/long-mode jump round trips\n");
++#endif
++#ifdef TEST_KERNEL_FAR_LOST_SS
++    puts_("PASS far jump without the GDT entry of SS\n");
+ #endif
+ #ifdef TEST_KERNEL_FAR_NULL_SS
+     puts_("PASS null-SS transition restores a valid compatibility stack\n");
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/hot.c b/src/engine/Tests/x86/kernel/hot.c
+--- a/src/engine/Tests/x86/kernel/hot.c	1970-01-01 05:00:00
++++ b/src/engine/Tests/x86/kernel/hot.c	2026-12-23 03:36:24
+@@ -0,0 +1,519 @@
++// Hot loops while another CPU takes their pages away, as an operating system does when it trims, copies on write or compacts memory. Built on the kernel of smp.c.
++// A hot loop in ring 3 is translated a second time, with variables, upper halves of vectors and results kept in ARM registers. All of it must be right again at every
++// page fault and interrupt. Each loop (hotstubs.s) runs in ring 0 first, where that translation is never used. That result, all registers and pages, is the reference.
++// One process runs one loop, by number from port 0xF7, so that the engine's statistics tell whether the loop used what it is meant to test: Tests/test-hot-loops.py.
++#define HOT_LOOPS
++#include "smp.c"
++
++#define HOT_VA 0x20000000ULL        // two pages in a row
++#define FAR_VA (HOT_VA + 0x10000ULL) // the third
++#define CODE_PAGES 2
++#define MOVABLE (3 + CODE_PAGES)
++#define ROUNDS 12
++
++struct Run {
++    u8 ymm[16][32];
++    u64 gpr[15]; // as in Frame: r15..r8, rdi, rsi, rbp, rdx, rcx, rbx, rax
++    u64 rip, cs, rflags, rsp, ss;
++};
++typedef struct {
++    struct Run run;
++    u64 page[3][512];
++} Result;
++
++// Name, 32-bit, rounds. The last one is for test_other_writer.
++#define LOOPS(X)                                                                                                                                                     \
++    X(stack64, 0, 3000000) X(stack32, 1, 3000000) X(array64, 0, 12000) X(array32, 1, 12000) X(twoarrays, 0, 12000) X(copyymm, 0, 20000) X(ymm4, 0, 3000000)          \
++    X(ymm8, 0, 1500000) X(x87, 0, 2000000) X(x87_32, 1, 2000000) X(invariant64, 0, 3000000) X(invariant32, 1, 3000000) X(constant, 0, 3000000)                       \
++    X(call64, 0, 2000000) X(call32, 1, 2000000) X(callptr, 0, 2000000) X(calllocal, 0, 2000000) X(twopages, 0, 2000000) X(carry, 0, 3000000)                         \
++    X(othersslot, 0, 30000000)
++#define DECLARE(n, bits32, count) extern char loop_##n[], loop_##n##_end[];
++LOOPS(DECLARE)
++#define ENTRY(n, bits32, count) {#n, loop_##n, loop_##n##_end, bits32, count},
++static const struct {
++    const char *name;
++    char *code, *end;
++    u32 bits32;
++    u64 count;
++} loops[] = {LOOPS(ENTRY)};
++enum { N_LOOPS = sizeof loops / sizeof loops[0], OTHERS_SLOT = N_LOOPS - 1 };
++
++extern void enter_run(struct Run *, u64 *saved_rsp);
++extern void save_ymm(struct Run *);
++
++static const u64 page_va[MOVABLE] = {HOT_VA, HOT_VA + 4096, FAR_VA, USER_VA, USER_VA + 4096};
++static u64 *page_pte[MOVABLE], page_frame[MOVABLE][2];
++static u32 page_at[MOVABLE];
++static bool poisoned[MOVABLE];
++static struct Run result_run[MAX_CPUS] __attribute__((aligned(64)));
++static Result reference, now;
++static volatile u32 hot_phase, hot_stop, moving;
++static u64 snapshot[512], moves, late_stores, lost_dirty;
++
++static bool hot_fault(Frame *f, u32 me) {
++    u64 va;
++    __asm__ volatile("mov %%cr2, %0" : "=r"(va));
++    for (int i = 0; i < MOVABLE; i++) {
++        if (page_va[i] != (va & ~4095ULL))
++            continue;
++        percpu[me].pf_count++;
++        u64 need = P | (f->err & 2 ? W : 0);
++        sti(); // the mover waits for this CPU's answer
++        while ((__atomic_load_n(page_pte[i], __ATOMIC_ACQUIRE) & need) != need)
++            pause();
++        cli();
++        return true;
++    }
++    say("page fault at address ", va, "");
++    say("  error ", f->err, "");
++    return false;
++}
++static void hot_leave(Frame *f, u32 me) {
++    struct Run *r = &result_run[me];
++    for (int i = 0; i < 15; i++)
++        r->gpr[i] = ((u64 *)f)[i];
++    r->rip = f->rip;
++    r->rflags = f->rflags;
++    r->rsp = f->rsp;
++}
++
++static void shoot(u64 va) {
++    shoot_va = va;
++    invlpg(va);
++    u32 want = acks + ncpus - 1;
++    send_ipi_others(V_IPI);
++    while (acks != want)
++        pause();
++}
++
++// One page goes to its other frame. The old frame gets a pattern: who still writes into it, or reads from it, uses memory that belongs to somebody else by now.
++#define POISON 0xCCCCCCCCCCCCCCCCULL
++static void move_page(int i, u64 how) {
++    u64 *pte = page_pte[i], flags = P | U | (i < 3 ? W | NX : 0), va = page_va[i];
++    u64 from = page_frame[i][page_at[i]], to = page_frame[i][page_at[i] ^ 1];
++    for (int k = 0; poisoned[i] && k < 512; k++)
++        late_stores += phys(to)[k] != POISON;
++    poisoned[i] = true;
++    // From here a store must set the dirty bit again.
++    __atomic_fetch_and(pte, ~0x60ULL, __ATOMIC_ACQ_REL);
++    shoot(va);
++    memcpy(snapshot, phys(from), 4096);
++    spin(how & 1 ? 2000 : 60000);
++    u64 was;
++    if (how & 2) { // copy on write: first read only, then the copy
++        was = __atomic_exchange_n(pte, from | (flags & ~W), __ATOMIC_ACQ_REL);
++        shoot(va);
++    } else { // gone for a while
++        was = __atomic_exchange_n(pte, 0, __ATOMIC_ACQ_REL);
++        shoot(va);
++    }
++    u64 *a = phys(from), *b = phys(to);
++    int changed = -1;
++    for (int k = 0; k < 512; k++) {
++        b[k] = a[k];
++        if (changed < 0 && b[k] != snapshot[k])
++            changed = k;
++    }
++    if (changed >= 0 && !(was & 0x40) && !lost_dirty++) {
++        lock(&print_lock);
++        puts_("  first store without it: page "), putu(i), puts_(", slot "), putu(changed), puts_(" was "), putu(snapshot[changed]), puts_(", is "), putu(b[changed]);
++        puts_(", kind of move "), putu(how & 3), puts_(", entry "), putu(was & 0xFFF), puts_("\n");
++        unlock(&print_lock);
++    }
++    __atomic_store_n(pte, to | flags, __ATOMIC_RELEASE);
++    shoot(va);
++    for (int k = 0; k < 512; k++)
++        a[k] = POISON;
++    page_at[i] ^= 1;
++    moves++;
++}
++
++static u64 pattern(u64 i) { return (i + 1) * 0x0101010101010101ULL; }
++static void run_loop(u32 me, int n, u32 ring, Result *out) {
++    for (int i = 0; i < 3; i++)
++        for (u64 k = 0; k < 512; k++)
++            ((volatile u64 *)page_va[i])[k] = (u64)i << 32 | k;
++    struct Run r;
++    for (int i = 0; i < 16; i++)
++        for (int k = 0; k < 4; k++)
++            ((u64 *)r.ymm[i])[k] = pattern(16 + 4 * i + k);
++    for (int i = 0; i < 15; i++)
++        r.gpr[i] = pattern(i);
++    r.gpr[8] = HOT_VA;
++    r.gpr[9] = FAR_VA;
++    r.gpr[10] = FAR_VA + 0x800;
++    r.gpr[12] = loops[n].count;
++    r.rip = USER_VA;
++    r.cs = loops[n].bits32 ? (ring ? 0xBB : 0xB0) : ring ? 0x2B : 0x08;
++    r.ss = ring ? 0x23 : 0x10;
++    r.rflags = 0x202;
++    r.rsp = FAR_VA + 0x800;
++    cli();
++    enter_run(&r, &percpu[me].enter_rsp);
++    save_ymm(&result_run[me]);
++    sti();
++    out->run = result_run[me];
++    if (loops[n].bits32) // the upper halves are undefined after 32-bit code, except in r8 to r15
++        for (int i = 8; i < 15; i++)
++            out->run.gpr[i] = (u32)out->run.gpr[i];
++    for (int i = 0; i < 3; i++)
++        for (u64 k = 0; k < 512; k++)
++            out->page[i][k] = ((volatile u64 *)page_va[i])[k];
++}
++
++static u32 compare(const char *when) {
++    static const char *const names[] = {"r15", "r14", "r13", "r12", "r11", "r10", "r9", "r8", "rdi", "rsi", "rbp", "rdx", "rcx", "rbx", "rax", "rip"};
++    u32 bad = 0;
++#define DIFFER(what, at, got, want)                                                                                                                                  \
++    if (!bad++) {                                                                                                                                                    \
++        lock(&print_lock);                                                                                                                                           \
++        puts_("  first difference, "), puts_(when), puts_(": "), puts_(what), puts_(" "), putu(at), puts_(" is "), putu(got), puts_(", not "), putu(want), puts_("\n"); \
++        unlock(&print_lock);                                                                                                                                         \
++    }
++    for (int i = 0; i < 16; i++)
++        if ((&now.run.gpr[0])[i] != (&reference.run.gpr[0])[i])
++            DIFFER(names[i], 0, (&now.run.gpr[0])[i], (&reference.run.gpr[0])[i]);
++    if (now.run.rsp != reference.run.rsp)
++        DIFFER("rsp", 0, now.run.rsp, reference.run.rsp);
++    if ((now.run.rflags ^ reference.run.rflags) & 0x8D5)
++        DIFFER("flags", 0, now.run.rflags, reference.run.rflags);
++    for (int i = 0; i < 64; i++)
++        if (((u64 *)now.run.ymm)[i] != ((u64 *)reference.run.ymm)[i])
++            DIFFER("ymm part", i, ((u64 *)now.run.ymm)[i], ((u64 *)reference.run.ymm)[i]);
++    for (int i = 0; i < 3; i++)
++        for (int k = 0; k < 512; k++)
++            if (now.page[i][k] != reference.page[i][k])
++                DIFFER("memory, page and slot", i * 1000 + k, now.page[i][k], reference.page[i][k]);
++    return bad;
++}
++
++static void rounds(u32 me, int n, u32 ring, bool move, const char *when, const char *result) {
++    u32 wrong = 0;
++    u64 faults = percpu[me].pf_count;
++    moving = move;
++    for (int r = 0; r < ROUNDS; r++) {
++        run_loop(me, n, ring, &now);
++        wrong += compare(when) != 0;
++    }
++    moving = 0;
++    while (hot_phase) // the move that is under way
++        pause();
++    say(result, wrong, "");
++    say("  page faults: ", percpu[me].pf_count - faults, "");
++    fails += wrong != 0;
++}
++
++static void test_moves(u32 me, int n) {
++    sti();
++    if (me == 0) {
++        for (u64 how = 0; !hot_stop; how++) {
++            hot_phase = 1;
++            if (moving)
++                move_page(how % 32 == 31 ? 3 + (how / 32) % CODE_PAGES : how % 3, how / 3);
++            hot_phase = 0;
++            spin(20000);
++        }
++    } else if (me == 1) {
++        run_loop(me, n, 0, &reference);
++        rounds(me, n, 3, false, "ring 3, no moves", "wrong rounds in ring 3, no moves: ");
++        rounds(me, n, 3, true, "ring 3", "wrong rounds in ring 3: ");
++        rounds(me, n, 0, true, "ring 0", "wrong rounds in ring 0: ");
++        hot_stop = 1;
++    } else {
++        while (!hot_stop)
++            pause();
++    }
++    barrier();
++    if (me == 0) {
++        say("moves: ", moves, "");
++        say("stores into a page already taken away: ", late_stores, "");
++        say("stores without the dirty bit: ", lost_dirty, "");
++        fails += (late_stores != 0) + (lost_dirty != 0);
++    }
++}
++
++// The loop has a store to this variable on its stack, but never does it. Another CPU writes the variable: that value has to stay.
++static void test_other_writer(u32 me) {
++    volatile u32 *slot = (volatile u32 *)((u64)phys(page_frame[2][0]) + 0x800 + 24);
++    sti();
++    if (me == 0) {
++        while (!hot_phase || slot[2] <= 260) // until the loop counts beside it: before that, the pages are being filled
++            pause();
++        u64 lost = 0, writes = 0;
++        for (u32 i = 1; !hot_stop; i++) {
++            *slot = i;
++            shoot(HOT_VA); // the loop is left and entered again
++            spin(20000);
++            writes++;
++            lost += *slot != i;
++        }
++        say("writes of another CPU: ", writes, "");
++        say("  undone by the loop: ", lost, "");
++        fails += lost != 0;
++    } else if (me == 1) {
++        hot_phase = 1;
++        run_loop(me, OTHERS_SLOT, 3, &now);
++        hot_stop = 1;
++    }
++    barrier();
++}
++
++// ---- fork, copy on write and exit on all CPUs, while new code keeps filling the code cache ----
++// Each CPU has a process of its own. It forks: the child's tables are copied, the pages become read-only in both, the parent flushes its TLB and writes, the child runs on
++// the next CPU, reads, writes and exits. Frames go back to a pool and come out again at once, as data or as page tables.
++#define FORK_VA 0x40000000ULL
++#define FORK_PAGES 4
++#define CHURN_VA 0xFFFF900300000000ULL
++#define CHURN_PAGES 1024
++#define CHURN_BLOCKS 682 // in a page, of 6 bytes: mov $n, %eax; ret
++typedef struct {
++    u64 root, tables[3], *pte, value, id;
++} Process;
++extern char fork_user[], fork_user_end[];
++static u64 pool[4096], pool_n, forks_done, cow_copies, cow_reuses;
++static u32 frame_refs[1 << 20];
++static volatile u32 pool_lock, fork_wrong;
++static Process running[MAX_CPUS], mail[MAX_CPUS];
++static volatile u32 mail_full[MAX_CPUS];
++
++static u64 pool_get(void) {
++    lock(&pool_lock);
++    u64 f = pool_n ? pool[--pool_n] : 0;
++    unlock(&pool_lock);
++    if (!f)
++        f = frame_alloc();
++    frame_refs[f >> 12] = 1;
++    return f;
++}
++static void pool_put(u64 f) {
++    if (__atomic_sub_fetch(&frame_refs[f >> 12], 1, __ATOMIC_ACQ_REL))
++        return;
++    phys(f)[0] = POISON;
++    lock(&pool_lock);
++    pool[pool_n++] = f;
++    unlock(&pool_lock);
++}
++static bool fork_fault(Frame *f, u32 me) {
++    u64 va;
++    __asm__ volatile("mov %%cr2, %0" : "=r"(va));
++    if (va < FORK_VA + 4096 || va >= FORK_VA + 4096 * (1 + FORK_PAGES) || (f->err & 3) != 3) {
++        say("page fault at address ", va, "");
++        say("  error ", f->err, "");
++        return false;
++    }
++    u64 *pte = running[me].pte + ((va >> 12) & 511), from = *pte & ADDR;
++    if (__atomic_load_n(&frame_refs[from >> 12], __ATOMIC_ACQUIRE) == 1) {
++        __atomic_fetch_or(pte, W, __ATOMIC_ACQ_REL);
++        __atomic_fetch_add(&cow_reuses, 1, __ATOMIC_RELAXED);
++        invlpg(va);
++    } else {
++        u64 to = pool_get();
++        for (int k = 0; k < 512; k++)
++            phys(to)[k] = phys(from)[k];
++        *pte = to | P | W | U | NX;
++        invlpg(va);
++        pool_put(from);
++        __atomic_fetch_add(&cow_copies, 1, __ATOMIC_RELAXED);
++    }
++    return true;
++}
++static void process_tables(Process *p, u64 id) {
++    p->root = pool_get();
++    for (int k = 0; k < 256; k++)
++        phys(p->root)[k] = 0;
++    for (int k = 256; k < 512; k++)
++        phys(p->root)[k] = phys(boot_root)[k];
++    for (int i = 0; i < 3; i++) {
++        p->tables[i] = pool_get();
++        for (int k = 0; k < 512; k++)
++            phys(p->tables[i])[k] = 0;
++    }
++    phys(p->root)[(FORK_VA >> 39) & 511] = p->tables[0] | P | W | U;
++    phys(p->tables[0])[(FORK_VA >> 30) & 511] = p->tables[1] | P | W | U;
++    phys(p->tables[1])[(FORK_VA >> 21) & 511] = p->tables[2] | P | W | U;
++    p->pte = phys(p->tables[2]);
++    u64 code = pool_get(); // may have been code, data or a table of a process that is gone
++    memcpy(phys(code), fork_user, (u64)(fork_user_end - fork_user));
++    *(u64 *)((u8 *)phys(code) + 2) = p->id = id;
++    p->pte[0] = code | P | U;
++}
++static void process_run(u32 me, u64 write, const char *who) {
++    struct Run r;
++    memset(&r, 0, sizeof r);
++    r.gpr[8] = FORK_VA + 4096;
++    r.gpr[9] = write;
++    r.gpr[12] = FORK_PAGES;
++    r.gpr[13] = running[me].value;
++    r.rip = FORK_VA;
++    r.cs = 0x2B;
++    r.ss = 0x23;
++    r.rflags = 0x202;
++    cli();
++    enter_run(&r, &percpu[me].enter_rsp);
++    struct Run *o = &result_run[me];
++    if (o->gpr[7] | o->gpr[5]) {
++        lock(&print_lock);
++        puts_("  "), puts_(who), puts_(" on CPU "), putu(me), puts_(": pages wrong before the write "), putu(o->gpr[7]), puts_(", after it "), putu(o->gpr[5]);
++        puts_(", is "), putu(o->gpr[6]), puts_(", not "), putu(running[me].value), puts_(", fork "), putu(forks_done), puts_("\n");
++        unlock(&print_lock);
++        __atomic_fetch_add(&fork_wrong, 1, __ATOMIC_RELAXED);
++    }
++    if (o->gpr[4] != running[me].id) {
++        say("  code of another process, number ", o->gpr[4], "");
++        __atomic_fetch_add(&fork_wrong, 1, __ATOMIC_RELAXED);
++    }
++    running[me].value = write;
++}
++static void process_exit(Process *p) {
++    for (int i = 0; i <= FORK_PAGES; i++)
++        pool_put(__atomic_exchange_n(&p->pte[i], 0, __ATOMIC_ACQ_REL) & ADDR);
++    for (int i = 2; i >= 0; i--)
++        pool_put(p->tables[i]);
++    pool_put(p->root);
++}
++static void run_child(u32 me) {
++    if (!__atomic_load_n(&mail_full[me], __ATOMIC_ACQUIRE))
++        return;
++    Process parent = running[me], child = mail[me];
++    __atomic_store_n(&mail_full[me], 0, __ATOMIC_RELEASE);
++    running[me] = child;
++    write_cr3(child.root);
++    process_run(me, child.value ^ 0xC000000000000000ULL, "child");
++    write_cr3(boot_root);
++    process_exit(&child);
++    running[me] = parent;
++}
++// Idle until a child is there, some calls deep: the way back needs return addresses from before the sleep.
++static volatile u32 idle_depth;
++static __attribute__((noinline)) u32 idle(u32 me, u32 deep) {
++    if (deep) {
++        u32 n = idle(me, deep - 1);
++        idle_depth = n;
++        return n + 1;
++    }
++    for (;;) {
++        cli();
++        if (__atomic_load_n(&mail_full[me], __ATOMIC_ACQUIRE))
++            break;
++        __asm__ volatile("sti; hlt");
++    }
++    sti();
++    return 0;
++}
++static void churn(u64 *next) {
++    for (int k = 0; k < 40; k++, ++*next) {
++        u64 i = *next % (CHURN_PAGES * (u64)CHURN_BLOCKS), at = i / CHURN_BLOCKS * 4096 + i % CHURN_BLOCKS * 6;
++        u32 got = ((u32(*)(void))(CHURN_VA + at))();
++        CHECK(got == (u32)at, "a block of code gave another block's number", got);
++    }
++}
++static void test_fork(u32 me) {
++    u64 count = 60000 / ncpus;
++    if (me == 0) {
++        puts_("loop fork\n");
++        on_fault = fork_fault;
++        for (u64 i = 0; i < CHURN_PAGES; i++) {
++            u64 f = frame_alloc();
++            for (u32 k = 0; k < CHURN_BLOCKS; k++) {
++                u8 *b = (u8 *)phys(f) + 6 * k;
++                b[0] = 0xB8;
++                *(u32 *)(b + 1) = (u32)(i * 4096 + 6 * k);
++                b[5] = 0xC3;
++            }
++            *pte_slot(boot_root, CHURN_VA + i * 4096) = f | P | W;
++        }
++    }
++    barrier();
++    Process *p = &running[me];
++    process_tables(p, me + 1);
++    p->value = (u64)(me + 1) << 32;
++    for (int i = 1; i <= FORK_PAGES; i++) {
++        u64 f = pool_get();
++        phys(f)[0] = p->value;
++        p->pte[i] = f | P | W | U | NX;
++    }
++    barrier();
++    u64 next = (u64)me * CHURN_PAGES / ncpus * CHURN_BLOCKS;
++    for (u64 n = 0; n < count; n++) {
++        churn(&next);
++        write_cr3(p->root);
++        process_run(me, (u64)(me + 1) << 32 | (n * 2 + 1), "parent before fork");
++        Process child;
++        process_tables(&child, (u64)(me + 1) << 48 | (n + 1));
++        for (int i = 1; i <= FORK_PAGES; i++) {
++            __atomic_fetch_and(&p->pte[i], ~W, __ATOMIC_ACQ_REL); // `lock and`, as ptep_set_wrprotect
++            u64 e = p->pte[i];
++            __atomic_fetch_add(&frame_refs[(e & ADDR) >> 12], 1, __ATOMIC_ACQ_REL);
++            child.pte[i] = e;
++        }
++        child.value = p->value;
++        write_cr3(p->root); // the flush at the end of fork
++        u32 to = (me + 1) % ncpus;
++        while (__atomic_load_n(&mail_full[to], __ATOMIC_ACQUIRE))
++            pause(); // that CPU is not done with the last one
++        mail[to] = child;
++        __atomic_store_n(&mail_full[to], 1, __ATOMIC_RELEASE);
++        if (to != me)
++            send_ipi(to, V_IPI);
++        process_run(me, (u64)(me + 1) << 32 | (n * 2 + 2), "parent after fork");
++        write_cr3(boot_root);
++        CHECK(idle(me, 12) == 12, "calls after hlt", 0); // each CPU sends one child and gets one
++        run_child(me);
++        __atomic_fetch_add(&forks_done, 1, __ATOMIC_RELAXED);
++    }
++    barrier();
++    if (me == 0) {
++        say("forks: ", forks_done, "");
++        say("  pages copied: ", cow_copies, "");
++        say("  pages reused: ", cow_reuses, "");
++        say("  frames taken: ", (next_frame - (32ULL << 20)) >> 12, "");
++        CHECK(!fork_wrong, "processes that saw a wrong page", fork_wrong);
++    }
++}
++
++static void test_hot_loops(u32 me) {
++    u32 n = inl(0xF7);
++    // Handlers get stacks of their own: a loop of ring 0 has its stack on a page that goes away.
++    static u8 stacks[MAX_CPUS][3][16384] __attribute__((aligned(16)));
++    for (int i = 0; i < 3; i++)
++        tss[me].ist[i] = (u64)stacks[me][i] + sizeof stacks[me][i];
++    if (n >= N_LOOPS) {
++        if (me == 0) {
++            idt[14].ist = 1;
++            idt[V_IPI].ist = 2;
++            idt[V_LEAVE].ist = 3;
++            on_leave = hot_leave;
++        }
++        barrier();
++        test_fork(me);
++        return;
++    }
++    if (me == 0) {
++        gdt[22] = 0x00CF9A000000FFFFULL; // 0xB0 kernel code, 32-bit
++        gdt[23] = 0x00CFFA000000FFFFULL; // 0xB8 user code, 32-bit
++        idt[14].ist = 1;
++        idt[V_IPI].ist = 2;
++        idt[V_LEAVE].ist = 3;
++        for (int i = 0; i < MOVABLE; i++) {
++            page_frame[i][0] = frame_alloc();
++            page_frame[i][1] = frame_alloc();
++            page_pte[i] = pte_slot(boot_root, page_va[i]);
++        }
++        u64 size = loops[n].end - loops[n].code;
++        for (int i = 0; i < CODE_PAGES; i++)
++            if (size > 4096 * i)
++                memcpy(phys(page_frame[3 + i][0]), loops[n].code + 4096 * i, size - 4096 * i > 4096 ? 4096 : size - 4096 * i);
++        for (int i = 0; i < MOVABLE; i++)
++            *page_pte[i] = page_frame[i][0] | P | U | (i < 3 ? W | NX : 0);
++        on_fault = hot_fault;
++        on_leave = hot_leave;
++        lock(&print_lock);
++        puts_("loop "), puts_(loops[n].name), puts_("\n");
++        unlock(&print_lock);
++    }
++    barrier();
++    if (n == OTHERS_SLOT)
++        test_other_writer(me);
++    else
++        test_moves(me, n);
++}
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/hotstubs.s b/src/engine/Tests/x86/kernel/hotstubs.s
+--- a/src/engine/Tests/x86/kernel/hotstubs.s	1970-01-01 05:00:00
++++ b/src/engine/Tests/x86/kernel/hotstubs.s	2026-12-23 01:38:59
+@@ -0,0 +1,374 @@
++// The loops of hot.c, and the way into and out of them. AT&T syntax. Each loop starts at a page of its own, is copied to user pages and ends with `int $66`.
++// On entry: rdi and rsi two data pages 64 KiB apart, rsp and rbp in the middle of the second one, rcx the count. All other registers hold a pattern that must survive.
++.text
++// enter_run(run, &saved): loads all registers from a struct Run and goes to its rip in its ring. Comes back through leave_user.
++.globl _enter_run
++_enter_run:
++    pushq %rbx
++    pushq %rbp
++    pushq %r12
++    pushq %r13
++    pushq %r14
++    pushq %r15
++    movq %rsp, (%rsi)
++    fninit
++    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
++    vmovdqu 32*\n(%rdi), %ymm\n
++    .endr
++    pushq 664(%rdi) // ss, rsp, rflags, cs, rip
++    pushq 656(%rdi)
++    pushq 648(%rdi)
++    pushq 640(%rdi)
++    pushq 632(%rdi)
++    testb $3, 640(%rdi)
++    jz 1f
++    swapgs
++1:  movq 512(%rdi), %r15
++    movq 520(%rdi), %r14
++    movq 528(%rdi), %r13
++    movq 536(%rdi), %r12
++    movq 544(%rdi), %r11
++    movq 552(%rdi), %r10
++    movq 560(%rdi), %r9
++    movq 568(%rdi), %r8
++    movq 584(%rdi), %rsi
++    movq 592(%rdi), %rbp
++    movq 600(%rdi), %rdx
++    movq 608(%rdi), %rcx
++    movq 616(%rdi), %rbx
++    movq 624(%rdi), %rax
++    movq 576(%rdi), %rdi
++    iretq
++.globl _save_ymm
++_save_ymm:
++    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
++    vmovdqu %ymm\n, 32*\n(%rdi)
++    .endr
++    ret
++
++.macro LOOP name
++    .p2align 12
++    .globl _loop_\name, _loop_\name\()_end
++    _loop_\name:
++.endm
++.macro DONE name
++    int $66
++    _loop_\name\()_end:
++.endm
++
++// ---- Variables on the stack ----
++LOOP stack64
++1:  movq 8(%rsp), %rax
++    addq $1, %rax
++    movq %rax, 8(%rsp)
++    movq 16(%rsp), %rdx
++    addq %rax, %rdx
++    movq %rdx, 16(%rsp)
++    addl $2, 24(%rsp)
++    addq $3, 32(%rsp)
++    decq %rcx
++    jnz 1b
++DONE stack64
++.code32
++LOOP stack32
++1:  movl -4(%ebp), %eax
++    addl $1, %eax
++    movl %eax, -4(%ebp)
++    addl $2, -8(%ebp)
++    addl $3, -12(%ebp)
++    movl -16(%ebp), %edx
++    addl %eax, %edx
++    movl %edx, -16(%ebp)
++    addl %edx, -20(%ebp)
++    addl $5, -24(%ebp)
++    decl %ecx
++    jnz 1b
++DONE stack32
++.code64
++
++// ---- An array, over a page boundary: rcx passes over 256 numbers from the middle of the first page ----
++LOOP array64
++    movq %rcx, %rdx
++2:  leaq 3072(%rdi), %rax
++    movl $256, %ecx
++1:  movq (%rax), %rbx
++    addq $1, %rbx
++    movq %rbx, (%rax)
++    addq $8, %rax
++    decl %ecx
++    jnz 1b
++    decq %rdx
++    jnz 2b
++DONE array64
++.code32
++LOOP array32
++    movl %ecx, %edx
++2:  leal 3072(%edi), %eax
++    movl $256, %ecx
++1:  addl $1, (%eax)
++    addl $4, %eax
++    decl %ecx
++    jnz 1b
++    decl %edx
++    jnz 2b
++DONE array32
++.code64
++LOOP twoarrays
++    movq %rcx, %rdx
++2:  leaq 3072(%rdi), %rax
++    leaq 1024(%rsi), %rbx
++    movl $256, %ecx
++1:  movq (%rax), %r8
++    movq (%rbx), %r9
++    addq %r8, %r9
++    movq %r9, (%rax)
++    addq $8, %rax
++    addq $8, %rbx
++    decl %ecx
++    jnz 1b
++    decq %rdx
++    jnz 2b
++DONE twoarrays
++
++// ---- Copies as memcpy does them, back and forth, one added in each pass so that a lost piece stays visible ----
++LOOP copyymm
++    vpcmpeqd %ymm2, %ymm2, %ymm2
++    movq %rcx, %rdx
++    movq %rdi, %r8
++    movq %rsi, %r9
++2:  movq %r8, %rax
++    movq %r9, %rbx
++    movl $64, %ecx
++1:  vmovdqu (%rax), %ymm0
++    vmovdqu 32(%rax), %ymm1
++    vpsubq %ymm2, %ymm0, %ymm0
++    vpsubq %ymm2, %ymm1, %ymm1
++    vmovdqu %ymm0, (%rbx)
++    vmovdqu %ymm1, 32(%rbx)
++    addq $64, %rax
++    addq $64, %rbx
++    decl %ecx
++    jnz 1b
++    xchgq %r8, %r9
++    decq %rdx
++    jnz 2b
++DONE copyymm
++
++// ---- 256-bit registers whose upper halves stay in ARM registers ----
++LOOP ymm4
++1:  vpaddq (%rdi), %ymm9, %ymm8
++    vmovdqu %ymm8, (%rdi)
++    vpaddq %ymm8, %ymm10, %ymm10
++    vpaddq 32(%rsi), %ymm11, %ymm11
++    decq %rcx
++    jnz 1b
++DONE ymm4
++LOOP ymm8
++1:  vpaddq (%rdi), %ymm8, %ymm8
++    vpaddq 32(%rdi), %ymm9, %ymm9
++    vpaddq 64(%rdi), %ymm10, %ymm10
++    vpaddq 96(%rdi), %ymm11, %ymm11
++    vpaddq (%rsi), %ymm12, %ymm12
++    vpaddq 32(%rsi), %ymm13, %ymm13
++    vpaddq 64(%rsi), %ymm14, %ymm14
++    vpaddq %ymm8, %ymm15, %ymm15
++    vpaddq %ymm12, %ymm15, %ymm15
++    vmovdqu %ymm15, 128(%rdi)
++    decq %rcx
++    jnz 1b
++DONE ymm8
++
++// ---- x87 ----
++LOOP x87
++    fld1
++    fstpl (%rdi)
++    fld1
++    fadd %st(0), %st
++    fstpl 8(%rsi)
++    fldz
++    fld1
++1:  fldl (%rdi)
++    fadd %st(1), %st
++    fstpl (%rdi)
++    fldl 8(%rsi)
++    faddp %st, %st(2)
++    decq %rcx
++    jnz 1b
++    fstp %st(0)
++    fstpl 64(%rdi)
++    fnstsw %ax
++    movzwl %ax, %eax
++DONE x87
++.code32
++LOOP x87_32
++    fld1
++    fstpl (%edi)
++    fld1
++    fadd %st(0), %st
++    fstpl 8(%esi)
++    fldz
++    fld1
++1:  fldl (%edi)
++    fadd %st(1), %st
++    fstpl (%edi)
++    fldl 8(%esi)
++    faddp %st, %st(2)
++    decl %ecx
++    jnz 1b
++    fstp %st(0)
++    fstpl 64(%edi)
++    fnstsw %ax
++    movzwl %ax, %eax
++DONE x87_32
++.code64
++
++// ---- Loads that do not change in the loop ----
++LOOP invariant64
++    movq $1, 8(%rsi)
++    movq $2, 16(%rsi)
++    movq $3, 24(%rsi)
++1:  movq 8(%rsi), %rax
++    addq %rax, (%rdi)
++    movq 16(%rsi), %rdx
++    addq %rdx, 64(%rdi)
++    movq 24(%rsi), %rbx
++    addq %rbx, 128(%rdi)
++    decq %rcx
++    jnz 1b
++DONE invariant64
++.code32
++LOOP invariant32
++    movl $1, 8(%esi)
++    movl $2, 16(%esi)
++    movl $3, 24(%esi)
++1:  movl 8(%esi), %eax
++    addl %eax, (%edi)
++    movl 16(%esi), %edx
++    addl %edx, 64(%edi)
++    movl 24(%esi), %ebx
++    addl %ebx, 128(%edi)
++    decl %ecx
++    jnz 1b
++DONE invariant32
++.code64
++LOOP constant
++1:  movdqa 3f(%rip), %xmm1
++    paddq (%rdi), %xmm1
++    movdqu %xmm1, (%rdi)
++    decq %rcx
++    jnz 1b
++    int $66
++    .p2align 12
++3:  .quad 5, 7
++DONE constant
++
++// ---- Calls out of the loop ----
++LOOP call64 // the called part only reads: tier 2 takes no other into a loop
++1:  addq $1, (%rdi)
++    call 3f
++    movq %rax, 8(%rdi)
++    decq %rcx
++    jnz 1b
++    int $66
++3:  movq 8(%rdi), %rax
++    addq $3, %rax
++    addq (%rsi), %rax
++    ret
++DONE call64
++.code32
++LOOP call32
++1:  addl $1, (%edi)
++    calll 3f
++    movl %eax, 8(%edi)
++    decl %ecx
++    jnz 1b
++    int $66
++3:  movl 8(%edi), %eax
++    addl $3, %eax
++    addl (%esi), %eax
++    retl
++DONE call32
++.code64
++LOOP callptr
++    leaq 3f(%rip), %rbx
++1:  callq *%rbx
++    decq %rcx
++    jnz 1b
++    int $66
++3:  addq $1, (%rdi)
++    movq 8(%rdi), %rax
++    addq $3, %rax
++    movq %rax, 8(%rdi)
++    ret
++DONE callptr
++LOOP calllocal // 4-byte variables right below the return address
++1:  call 3f
++    decq %rcx
++    jnz 1b
++    int $66
++3:  subq $24, %rsp
++    movl $2, 20(%rsp)
++    movl %ecx, 16(%rsp)
++    addl $2, 20(%rsp)
++    movl 20(%rsp), %eax
++    addq %rax, (%rdi)
++    addq $24, %rsp
++    ret
++DONE calllocal
++
++// ---- The rest ----
++LOOP twopages // the loop itself lies on two code pages
++    jmp 1f
++    .space 4096 - 17 - (. - _loop_twopages), 0x90
++1:  addq $1, (%rdi)
++    addq $2, 8(%rdi)
++    movq 16(%rdi), %rax
++    addq $3, %rax
++    movq %rax, 16(%rdi)
++    addq $4, (%rsi)
++    decq %rcx
++    jnz 1b
++DONE twopages
++LOOP carry
++1:  addq (%rsi), %rax
++    adcq 8(%rsi), %rdx
++    movq %rax, (%rdi)
++    movq %rdx, 8(%rdi)
++    addb $3, 65(%rdi)
++    addw $5, 130(%rdi)
++    decq %rcx
++    jnz 1b
++DONE carry
++
++LOOP othersslot
++    xorl %r8d, %r8d
++1:  movl 24(%rsp), %eax
++    testl %r8d, %r8d
++    je 3f
++    movl %edi, 24(%rsp)
++3:  addl $1, 32(%rsp)
++    decq %rcx
++    jne 1b
++DONE othersslot
++// One process of the fork test: each of rcx pages from rdi must hold rbx, then gets rsi. r8 and r10 count what was wrong before and after, r9 is what was there instead.
++.p2align 12
++.globl _fork_user, _fork_user_end
++_fork_user:
++    movabsq $0x1122334455667788, %r11 // each process has its own number here
++1:  movq (%rdi), %rax
++    cmpq %rbx, %rax
++    je 2f
++    incq %r8
++    movq %rax, %r9
++2:  movq %rsi, (%rdi)
++    movq (%rdi), %rax
++    cmpq %rsi, %rax
++    je 3f
++    incq %r10
++3:  addq $4096, %rdi
++    decq %rcx
++    jnz 1b
++    int $66
++_fork_user_end:
++
++// The writer raises the data and then the number at 64(%rdi). Who sees a number must see data at least as new. rbx counts the cases where not.
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/hybrid.c b/src/engine/Tests/x86/kernel/hybrid.c
+--- a/src/engine/Tests/x86/kernel/hybrid.c	2026-12-22 05:07:57
++++ b/src/engine/Tests/x86/kernel/hybrid.c	2026-12-23 01:38:59
+@@ -445,11 +445,17 @@
+     CHECK(irq_count == 0);
+     __asm__ volatile("sti\n nop");
+     CHECK(irq_count == 1);
++    // A stop asked for while the vector is being taken: the handler starts first. The host cannot see a vector that is only on its way,
++    // and would let a more important one in before it.
++    __asm__ volatile("cli");
++    command(23);
++    __asm__ volatile("sti\n nop\n nop");
++    CHECK(irq_count == 2);
+     // sti; hlt with one waiting does not sleep.
+     __asm__ volatile("cli");
+     command(4);
+     __asm__ volatile("mov $0, %%r13\n mov $1, %%r14\n sti\n hlt\n" : : : "r13", "r14");
+-    CHECK(irq_count == 2);
++    CHECK(irq_count == 3);
+ }
+ 
+ static void test_tsc(void) {
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/kernel-far-lost-stack.c b/src/engine/Tests/x86/kernel/kernel-far-lost-stack.c
+--- a/src/engine/Tests/x86/kernel/kernel-far-lost-stack.c	1970-01-01 05:00:00
++++ b/src/engine/Tests/x86/kernel/kernel-far-lost-stack.c	2026-12-23 03:43:24
+@@ -0,0 +1,6 @@
++// Long-mode kernel far jump just after LGDT took away the entry that SS was
++// loaded from. Mirrors the boot loader GRUB, which starts Linux this way: the
++// jump keeps SS and must not read its entry again.
++#define TEST_KERNEL_FAR_JUMPS 1
++#define TEST_KERNEL_FAR_LOST_SS 1
++#include "descriptor-widths.c"
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/kernel.c b/src/engine/Tests/x86/kernel/kernel.c
+--- a/src/engine/Tests/x86/kernel/kernel.c	2026-12-22 05:07:57
++++ b/src/engine/Tests/x86/kernel/kernel.c	2026-12-23 03:36:24
+@@ -387,7 +387,7 @@
+     r = run_user(u_div0, 0, 0);
+     CHECK(r == 0x100, "div status %x", r);
+     r = run_user(u_int3, 0, 0);
+-    CHECK(r == 0x103 && last_rip == user_rip(u_int3) + 1, "int3 status %x rip %x", r, last_rip);
++    CHECK(r == 0x103 && last_rip == user_rip(u_int3) + 5 && (last_flags & 0x8D5) == 0x95, "int3 status %x rip %x flags %x", r, last_rip, last_flags);
+     r = run_user(u_noncanon, 0, 0);
+     CHECK(r == 0x10D, "noncanonical status %x", r);
+     // Private-window isolation is not part of this qualification: its
+@@ -396,7 +396,7 @@
+     r = run_user(u_kernel_read, (u64)&ticks, 0);
+     CHECK(r == 0x10E && last_err == 5 && last_cr2 == (u64)&ticks, "kernel read status %x err %x cr2 %x", r, last_err, last_cr2);
+     r = run_user(u_int80, 0, 0);
+-    CHECK(r == 0 && last_vector == 128 && last_rdi == 0x55, "int80 status %x vec %x rdi %x", r, last_vector, last_rdi);
++    CHECK(r == 0 && last_vector == 128 && last_rdi == 0x55 && (last_flags & 0x8D5) == 0x95, "int80 status %x vec %x rdi %x flags %x", r, last_vector, last_rdi, last_flags);
+     // Exec from unmapped user page.
+     r = run_user((char *)user_blob + (0x500000 - UCODE), 0, 0);
+     CHECK(r == 0x10E && (last_err & 0x10) && last_cr2 == 0x500000, "fetch status %x err %x cr2 %x", r, last_err, last_cr2);
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/kstubs.s b/src/engine/Tests/x86/kernel/kstubs.s
+--- a/src/engine/Tests/x86/kernel/kstubs.s	2026-12-22 05:07:57
++++ b/src/engine/Tests/x86/kernel/kstubs.s	2026-12-23 03:36:24
+@@ -251,12 +251,16 @@
+     xorl %edx, %edx
+     divl %ecx
+     jmp 8b
+-_u_int3:
++_u_int3: // rdi: 0. Only the handler sees the flags of cmp here and below: xor overwrites them
++    cmpq $1, %rdi
+     int3
++    xorl %ecx, %ecx
+     jmp 8b
+ _u_int80:
+     movq $0x55, %rax
++    cmpq $0x56, %rax
+     int $0x80
++    xorl %ecx, %ecx
+     jmp 8b
+ _u_noncanon:
+     movq $0x0000800000000000, %rax
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/smp.c b/src/engine/Tests/x86/kernel/smp.c
+--- a/src/engine/Tests/x86/kernel/smp.c	2026-12-22 14:38:20
++++ b/src/engine/Tests/x86/kernel/smp.c	2026-12-23 03:43:24
+@@ -134,7 +134,7 @@
+     return phys(table) + ((va >> 12) & 0x1ff);
+ }
+ 
+-static u64 gdt[6 + 2 * MAX_CPUS] __attribute__((aligned(16)));
++static u64 gdt[8 + 2 * MAX_CPUS] __attribute__((aligned(16)));
+ static struct {
+     u32 r0;
+     u64 rsp[3];
+@@ -158,9 +158,10 @@
+     u64 pad[3];
+ } percpu[MAX_CPUS] __attribute__((aligned(64)));
+ 
+-extern char isr13[], isr14[], isr64[], isr65[], isr66[], syscall_entry[], user_blob[], user_blob_end[], load_resume[];
++extern char isr13[], isr14[], isr64[], isr65[], isr66[], syscall_entry[], user_blob[], user_blob_end[], load_resume[], store_resume[];
+ extern __attribute__((noreturn)) void leave_user(u64 saved);
+ extern u64 load_or_fault(u64 va);
++extern u64 store_or_fault(u64 va, u64 value);
+ 
+ static inline u32 apic_rd(u32 r) { return *(volatile u32 *)(APIC_VA + r); }
+ static inline void apic_wr(u32 r, u32 v) { *(volatile u32 *)(APIC_VA + r) = v; }
+@@ -185,17 +186,26 @@
+ static volatile u32 acks, pong;
+ static volatile u64 ping_count;
+ static volatile bool ping_replies;
++static bool (*on_fault)(Frame *f, u32 me); // true: the fault is dealt with
++static void (*on_leave)(Frame *f, u32 me);
+ 
+ void trap(Frame *f) {
+     u32 me = this_cpu();
+     switch (f->vector) {
+         case 14:
++            if (on_fault && on_fault(f, me))
++                return;
+             if (f->rip == (u64)load_resume - 3) { // the mov in load_or_fault
+                 percpu[me].pf_count++;
+                 f->rax = ~0ULL;
+                 f->rip = (u64)load_resume;
+                 return;
+             }
++            if (f->rip == (u64)store_resume - 3) { // the mov in store_or_fault
++                f->rax = ~0ULL;
++                f->rip = (u64)store_resume;
++                return;
++            }
+             say("unexpected page fault at rip ", f->rip, "");
+             outl(0xF4, 91);
+             return;
+@@ -213,6 +223,8 @@
+             apic_wr(0xB0, 0);
+             return;
+         case V_LEAVE:
++            if (on_leave)
++                on_leave(f, me);
+             leave_user(percpu[me].enter_rsp);
+         default:
+             say("unexpected vector ", f->vector, "");
+@@ -1112,6 +1124,46 @@
+         puts_("PASS page tables\n");
+ }
+ 
++// A byte or 16 bits of a live entry changed by a locked AND, OR or XOR: Linux write-protects a program's pages this way at every fork.
++#define LOCKED(op, at, sf, zf) __asm__ volatile("lock " op ", %0\n sets %1\n setz %2" : "+m"(*(at)), "=q"(sf), "=q"(zf) : : "cc")
++static void test_narrow_tables(u32 me) {
++    u64 cr0, frame = frame_alloc(), base = TEST_VA + 0x200000 + (u64)me * PT_PAGES * 4096, live = frame | P | W | 0x60 | NX;
++    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
++    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | 1 << 16)); // ring 0 respects read-only pages too
++    barrier();
++    for (u64 r = 0; r < 4000; r++) {
++        u64 va = base + r % PT_PAGES * 4096;
++        volatile u64 *slot = pte_slot(boot_root, va);
++        volatile u8 *bytes = (volatile u8 *)slot, sf, zf;
++        *slot = live;
++        invlpg(va);
++        CHECK(!store_or_fault(va, r), "store through a writable entry", r);
++        switch (r & 3) {
++            case 0: LOCKED("andb $0xfd", bytes, sf, zf); break;
++            case 1: LOCKED("andw $0xfffd", (volatile u16 *)slot, sf, zf); break;
++            case 2: LOCKED("xorb $2", bytes, sf, zf); break;
++            default: LOCKED("xorw $2", (volatile u16 *)slot, sf, zf);
++        }
++        CHECK(!zf, "zero flag of a narrow locked operation on an entry", r);
++        invlpg(va);
++        CHECK(store_or_fault(va, ~r) == ~0ULL && *phys(frame) == r, "store after a narrow operation made the entry read-only", r);
++        CHECK(*slot == (live & ~(u64)W), "entry after a narrow locked operation", *slot);
++        LOCKED("andb $0xff", bytes + 7, sf, zf); // NX is its sign
++        CHECK(sf && !zf, "sign flag of a locked AND on the last byte", r);
++        LOCKED("xorb $0x80", bytes + 7, sf, zf);
++        CHECK(!sf && zf && *slot == (live & ~(u64)(W | NX)), "a locked XOR on the last byte", *slot);
++        LOCKED("orw $2", (volatile u16 *)slot, sf, zf);
++        invlpg(va);
++        CHECK(!store_or_fault(va, ~r) && *phys(frame) == ~r, "store after a narrow operation made the entry writable", r);
++        *slot = 0;
++        invlpg(va);
++    }
++    barrier();
++    __asm__ volatile("mov %0, %%cr0" : : "r"(cr0));
++    if (me == 0)
++        puts_("PASS bytes of page table entries\n");
++}
++
+ static u64 roots[MAX_CPUS][2];
+ static void test_cr3(u32 me) {
+     u64 n = 500000, t;
+@@ -1307,6 +1359,10 @@
+     }
+ }
+ 
++#ifdef HOT_LOOPS
++static void test_hot_loops(u32 me); // hot.c
++#endif
++
+ // ---- Boot ----
+ static volatile u32 tables_ready;
+ void kmain(u64 ram, u64 me) {
+@@ -1359,6 +1415,9 @@
+     if (me == 0)
+         say("vCPUs: ", ncpus, tso_on ? ", EnTSO on" : ", EnTSO off: memory order is expected to fail, and the rest is skipped");
+     barrier();
++#ifdef HOT_LOOPS
++    test_hot_loops((u32)me);
++#else
+     test_tso((u32)me);
+     if (tso_on) {
+         test_atomics((u32)me);
+@@ -1369,10 +1428,12 @@
+         test_smc_visible((u32)me);
+         test_mixed_page(me);
+     test_tables((u32)me);
++        test_narrow_tables((u32)me);
+         test_cr3((u32)me);
+         test_user((u32)me);
+         test_spaces((u32)me);
+     }
++#endif
+     barrier();
+     if (me == 0) {
+         say("done, ", fails, " failures");
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/engine/Tests/x86/kernel/smpstubs.s b/src/engine/Tests/x86/kernel/smpstubs.s
+--- a/src/engine/Tests/x86/kernel/smpstubs.s	2026-12-22 05:07:57
++++ b/src/engine/Tests/x86/kernel/smpstubs.s	2026-12-23 03:43:24
+@@ -145,6 +145,15 @@
+ _load_resume:
+     ret
+ 
++// The same for a store: rax is 0 when it was done, all ones when it faulted.
++.globl _store_or_fault
++_store_or_fault:
++    xorl %eax, %eax
++    movq %rsi, (%rdi)
++.globl _store_resume
++_store_resume:
++    ret
++
+ .data
+ .p2align 4
+ .globl _boot_stacks

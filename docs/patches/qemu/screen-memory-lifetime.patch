@@ -1,0 +1,148 @@
+--- a/hw/display/vmsvga3d/vmware_vga.c
++++ b/hw/display/vmsvga3d/vmware_vga.c
+@@ -10496,6 +10496,9 @@
+                                  display_depth));
+         surface = qemu_create_displaysurface_from(
+             s->active_width, s->active_height, format, stride, scanout);
++        if (scanout == s->screen_base || scanout == s->screen_retired_base) {
++            vmsvga_mirror_hold(surface, scanout);
++        }
+ #ifdef CONFIG_PIXMAN
+         if (!register_handoff_scanout && s->active_depth == 8) {
+             pixman_image_set_indexed(surface->image, &s->indexed_palette);
+@@ -12862,7 +12865,7 @@
+         }
+         s->screen_stride = (uint32_t)stride;
+         if (s->screen_backing_valid) {
+-            g_clear_pointer(&s->screen_base, g_free);
++            g_clear_pointer(&s->screen_base, vmsvga_mirror_free);
+             s->screen_base_size = 0;
+         } else {
+             s->screen_base_size = (size_t)size;
+--- a/hw/display/vmsvga3d/vmware_vga_gmr.c
++++ b/hw/display/vmsvga3d/vmware_vga_gmr.c
+@@ -864,12 +864,76 @@
+             s->gmrfb_defined ? s->gmrfb_offset : 0,
+             s->gmrfb_defined ? s->gmrfb_bytes_per_line : 0,
+             s->screen_handoff_active, s->svga_surface_bound);
++}
++
++/*
++ * The console, a screenshot and the Mac window read a mirror through the pixman
++ * image of the display surface. The guest can replace the mirror (new screen
++ * size, device reset) before the console gets its next surface, and the window
++ * lets go of the old image even later, on another thread. So every image holds
++ * its mirror, and a mirror that is still held is freed by its last image.
++ */
++static GMutex vmsvga_mirror_lock;
++static GHashTable *vmsvga_mirror_holds; /* mirror -> number of images; MIRROR_DEAD: free it with the last one */
++#define VMSVGA_MIRROR_DEAD (1u << 31)
++
++static void vmsvga_mirror_release(pixman_image_t *image, void *mirror)
++{
++    guint holds;
++    bool last;
++
++    g_mutex_lock(&vmsvga_mirror_lock);
++    holds = GPOINTER_TO_UINT(g_hash_table_lookup(vmsvga_mirror_holds, mirror)) - 1;
++    last = holds == VMSVGA_MIRROR_DEAD;
++    if (last || holds == 0) {
++        g_hash_table_remove(vmsvga_mirror_holds, mirror);
++    } else {
++        g_hash_table_insert(vmsvga_mirror_holds, mirror, GUINT_TO_POINTER(holds));
++    }
++    g_mutex_unlock(&vmsvga_mirror_lock);
++    if (last) {
++        g_free(mirror);
++    }
++}
++
++static void vmsvga_mirror_hold(DisplaySurface *surface, uint8_t *mirror)
++{
++    guint holds;
++
++    g_mutex_lock(&vmsvga_mirror_lock);
++    if (vmsvga_mirror_holds == NULL) {
++        vmsvga_mirror_holds = g_hash_table_new(NULL, NULL);
++    }
++    holds = GPOINTER_TO_UINT(g_hash_table_lookup(vmsvga_mirror_holds, mirror));
++    g_hash_table_insert(vmsvga_mirror_holds, mirror, GUINT_TO_POINTER(holds + 1));
++    g_mutex_unlock(&vmsvga_mirror_lock);
++    pixman_image_set_destroy_function(surface->image, vmsvga_mirror_release, mirror);
+ }
+ 
++static void vmsvga_mirror_free(void *mirror)
++{
++    guint holds;
++
++    if (mirror == NULL) {
++        return;
++    }
++    g_mutex_lock(&vmsvga_mirror_lock);
++    holds = vmsvga_mirror_holds == NULL ? 0 :
++            GPOINTER_TO_UINT(g_hash_table_lookup(vmsvga_mirror_holds, mirror));
++    if (holds != 0) {
++        g_hash_table_insert(vmsvga_mirror_holds, mirror,
++                            GUINT_TO_POINTER(holds | VMSVGA_MIRROR_DEAD));
++    }
++    g_mutex_unlock(&vmsvga_mirror_lock);
++    if (holds == 0) {
++        g_free(mirror);
++    }
++}
++
+ static void vmsvga_screen_base_clear(struct vmsvga_state_s *s)
+ {
+-    g_clear_pointer(&s->screen_base, g_free);
+-    g_clear_pointer(&s->screen_retired_base, g_free);
++    g_clear_pointer(&s->screen_base, vmsvga_mirror_free);
++    g_clear_pointer(&s->screen_retired_base, vmsvga_mirror_free);
+ 
+     s->screen_base_size = 0;
+     s->screen_stride = 0;
+@@ -1012,7 +1076,7 @@
+         }
+     }
+ 
+-    g_free(s->screen_base);
++    vmsvga_mirror_free(s->screen_base);
+ 
+     s->screen_base = new_base;
+     s->screen_base_size = size;
+@@ -1316,18 +1380,18 @@
+ 
+         if (retired_visible) {
+             if (old_base != old_retired) {
+-                g_free(old_base);
++                vmsvga_mirror_free(old_base);
+             }
+         } else if (base_visible) {
+             if (old_retired != old_base) {
+-                g_free(old_retired);
++                vmsvga_mirror_free(old_retired);
+             }
+             s->screen_retired_base = old_base;
+         } else {
+             if (old_retired != old_base) {
+-                g_free(old_retired);
++                vmsvga_mirror_free(old_retired);
+             }
+-            g_free(old_base);
++            vmsvga_mirror_free(old_base);
+             s->screen_retired_base = NULL;
+         }
+ 
+@@ -2160,11 +2224,11 @@
+     }
+ 
+     if (!screen_base_visible) {
+-        g_clear_pointer(&s->screen_base, g_free);
++        g_clear_pointer(&s->screen_base, vmsvga_mirror_free);
+         s->screen_base_size = 0;
+     }
+     if (!screen_retired_base_visible) {
+-        g_clear_pointer(&s->screen_retired_base, g_free);
++        g_clear_pointer(&s->screen_retired_base, vmsvga_mirror_free);
+     }
+ 
+     if (!s->screen_defined) {

@@ -1,0 +1,50 @@
+--- a/src/qemu/ui/cocoa.m
++++ b/src/qemu/ui/cocoa.m
+@@ -1572,7 +1572,8 @@
+     return NO;
+ }
+ 
+-/* The window comes back with a click on the Dock icon, with Command-Tab and with "Open Window" in the WVM app. */
++/* The window comes back with a click on the Dock icon, with Command-Tab and with "Open Window" in the WVM app, also when it was minimized:
++ * with "Minimize windows into application icon" on, the Dock has no other place to click. */
+ - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible
+ {
+     [self showWindow];
+@@ -1581,7 +1582,7 @@
+ 
+ - (void)applicationDidBecomeActive:(NSNotification *)notification
+ {
+-    /* The question of windowShouldClose makes the app active, and that news can arrive after the answer. */
++    /* The question of windowShouldClose and a click on the yellow button make the app active, and that news can arrive after the window is gone. */
+     if (CACurrentMediaTime() - wentToBackground > 1) {
+         [self showWindow];
+     }
+@@ -1592,9 +1593,6 @@
+     NSWindow *window = [cocoaView window];
+     [NSApp unhide:nil];
+     [self showWindow];
+-    if ([window isMiniaturized]) {
+-        [window deminiaturize:self];
+-    }
+     [window orderFrontRegardless];
+     [NSApp activateIgnoringOtherApps:YES];
+ }
+@@ -1602,9 +1600,17 @@
+ - (void)showWindow
+ {
+     NSWindow *window = [cocoaView window];
+-    if (![window isVisible] && ![window isMiniaturized] && !leavesFullScreenForBackground) {
++    if ([window isMiniaturized]) {
++        [window deminiaturize:self];
++        [window makeKeyAndOrderFront:self]; /* the keyboard too */
++    } else if (![window isVisible] && !leavesFullScreenForBackground) {
+         [window makeKeyAndOrderFront:self];
+     }
++}
++
++- (void)windowWillMiniaturize:(NSNotification *)notification
++{
++    wentToBackground = CACurrentMediaTime();
+ }
+ 
+ - (void)runInBackground:(id)sender

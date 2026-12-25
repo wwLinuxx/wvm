@@ -1,0 +1,7 @@
+{
+    "files.exclude": { "**/.DS_Store": true },
+    "files.watcherExclude": { "**/.build/**": true, "**/src/qemu/**": true, "**/_backup_modules/**": true },
+    "search.exclude": { "**/.build": true, "**/_backup_modules": true },
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/.build/qemu/compile_commands.json",
+    "cmake.configureOnOpen": false
+}

@@ -1,0 +1,567 @@
+--- a/src/qemu/audio/coreaudio.m
++++ b/src/qemu/audio/coreaudio.m
+@@ -24,6 +24,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include <CoreAudio/CoreAudio.h>
++#include <AudioToolbox/AudioConverter.h>
+ #include <math.h>
+ #include <pthread.h>            /* pthread_X */
+ 
+@@ -40,8 +41,19 @@
+  * waking instantaneously on any real audio signal.
+  */
+ #define COREAUDIO_SILENCE_EPSILON       1.5e-4f
+-#define COREAUDIO_SILENCE_SUSPEND_MS    500u
++#define COREAUDIO_SILENCE_SUSPEND_MS    10000u  /* AirPods need a second to start again */
+ 
++/*
++ * The sound of the guest comes in small pieces, now and then a little late. Playback begins only when STORE_MS are there, also after a
++ * silence and after the store ran empty; without it every late piece is a gap. More than STORE_MAX_MS makes the sound lag behind the
++ * picture. That is so after the start of AirPods, which takes a second, and when the clock of the device is slower than the guest's. Then
++ * pieces of silence are left out, and of other sound every eighth is blended into the one before.
++ */
++#define COREAUDIO_STORE_MS              100u    /* 50 more each time it was not enough, up to STORE_TOP_MS */
++#define COREAUDIO_STORE_TOP_MS          200u
++#define COREAUDIO_STORE_MAX_MS          250u
++#define COREAUDIO_BLEND_EVERY           8
++
+ #define TYPE_AUDIO_COREAUDIO "audio-coreaudio"
+ OBJECT_DECLARE_SIMPLE_TYPE(AudioCoreaudio, AUDIO_COREAUDIO)
+ 
+@@ -62,7 +74,14 @@
+     uint64_t silent_frames;
+     bool suspend_requested;
+     bool coreaudio_suspended;
++    bool filling;           /* silent until the store is full enough */
++    bool draining;          /* the guest has stopped: play the rest, and after a while stop the device */
++    unsigned pieces;        /* since the last one that was blended */
++    unsigned store_ms;
+     RateCtl suspend_rate;
++    Float64 device_rate;
++    AudioConverterRef converter; /* NULL: the device plays at the rate of the voice */
++    QEMUBH *rate_bh;
+ } CoreaudioVoiceOut;
+ 
+ static void update_out_device_playback_state(CoreaudioVoiceOut *core);
+@@ -94,12 +113,33 @@
+     return false;
+ }
+ 
++static UInt32 coreaudio_round_frames(CoreaudioVoiceOut *core);
++
++static size_t coreaudio_ms_to_bytes(CoreaudioVoiceOut *core, unsigned ms)
++{
++    return (size_t)core->hw.info.freq * ms / 1000 * core->hw.info.bytes_per_frame;
++}
++
++/* two rounds of the device at least, for one with large rounds, and never more than the buffer can hold */
++static size_t coreaudio_store_bytes(CoreaudioVoiceOut *core)
++{
++    size_t round = (size_t)coreaudio_round_frames(core) * core->hw.info.bytes_per_frame;
++
++    return MIN(MAX(coreaudio_ms_to_bytes(core, core->store_ms), 2 * round), core->hw.size_emul / 4 * 3);
++}
++
+ static const AudioObjectPropertyAddress voice_out_addr = {
+     kAudioHardwarePropertyDefaultOutputDevice,
+     kAudioObjectPropertyScopeGlobal,
+     kAudioObjectPropertyElementMain
+ };
+ 
++static const AudioObjectPropertyAddress device_rate_addr = {
++    kAudioDevicePropertyNominalSampleRate,
++    kAudioObjectPropertyScopeGlobal,
++    kAudioObjectPropertyElementMain
++};
++
+ static OSStatus coreaudio_get_voice_out(AudioDeviceID *id)
+ {
+     UInt32 size = sizeof(*id);
+@@ -182,6 +222,13 @@
+                                       d);
+ }
+ 
++static OSStatus coreaudio_get_device_rate(AudioDeviceID id, Float64 *rate)
++{
++    UInt32 size = sizeof(*rate);
++
++    return AudioObjectGetPropertyData(id, &device_rate_addr, 0, NULL, &size, rate);
++}
++
+ static OSStatus coreaudio_get_out_isrunning(AudioDeviceID id, UInt32 *result)
+ {
+     UInt32 size = sizeof(*result);
+@@ -355,7 +402,33 @@
+     coreaudio_voice_out_buf_unlock(core, "coreaudio_get_buffer_out");
+     return ret;
+ }
++
++/* True: too much in store, and this piece needs no place of its own. */
++static bool coreaudio_shorten(CoreaudioVoiceOut *core, const float *piece, size_t size)
++{
++    HWVoiceOut *hw = &core->hw;
++    size_t count = size / sizeof(float), all = hw->size_emul / sizeof(float), at;
+ 
++    if (hw->pending_emul < size || hw->pending_emul <= MIN(coreaudio_ms_to_bytes(core, COREAUDIO_STORE_MAX_MS), hw->size_emul / 4 * 3)) {
++        return false;
++    }
++    if (!coreaudio_pcm_f32_is_audible(piece, size)) {
++        return true;
++    }
++    if (++core->pieces < COREAUDIO_BLEND_EVERY) {
++        return false;
++    }
++    core->pieces = 0;
++    at = audio_ring_posb(hw->pos_emul, size, hw->size_emul) / sizeof(float);
++    for (size_t i = 0; i < count; i++) {
++        float *old = (float *)hw->buf_emul + (at + i) % all;
++        float part = (float)(i / hw->info.nchannels) / (count / hw->info.nchannels);
++
++        *old += (piece[i] - *old) * part;
++    }
++    return true;
++}
++
+ static size_t coreaudio_put_buffer_out(HWVoiceOut *hw, void *buf, size_t size)
+ {
+     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+@@ -366,6 +439,11 @@
+         return 0;
+     }
+ 
++    if (!core->coreaudio_suspended && size && coreaudio_shorten(core, buf, size)) {
++        coreaudio_voice_out_buf_unlock(core, "coreaudio_put_buffer_out");
++        return size;
++    }
++
+     ret = audio_generic_put_buffer_out(hw, buf, size);
+ 
+     if ((core->coreaudio_suspended || core->suspend_requested) &&
+@@ -376,6 +454,7 @@
+             core->coreaudio_suspended = false;
+             /* Drop any buffered leading silence so audible playback starts with zero delay. */
+             hw->pending_emul = ret;
++            core->filling = true;
+             need_resume = true;
+         }
+     }
+@@ -409,12 +488,20 @@
+ static void coreaudio_suspend_bh_cb(void *opaque)
+ {
+     CoreaudioVoiceOut *core = opaque;
+-    bool should_suspend;
++    bool should_suspend, drained;
+ 
+     if (coreaudio_voice_out_buf_lock(core, "coreaudio_suspend_bh_cb")) {
+         return;
+     }
+ 
++    drained = core->draining && core->suspend_requested;
++    if (drained) {
++        core->draining = false;
++        core->enabled = false;
++        core->suspend_requested = false;
++        core->hw.pending_emul = 0;
++    }
++
+     should_suspend = core->suspend_requested && core->enabled &&
+                      !core->coreaudio_suspended &&
+                      core->device_id != kAudioDeviceUnknown &&
+@@ -426,6 +513,11 @@
+ 
+     coreaudio_voice_out_buf_unlock(core, "coreaudio_suspend_bh_cb");
+ 
++    if (drained && core->device_id != kAudioDeviceUnknown) {
++        update_out_device_playback_state(core);
++        return;
++    }
++
+     if (!should_suspend) {
+         return;
+     }
+@@ -442,6 +534,32 @@
+     }
+ }
+ 
++/* The converter asks for sound at the rate of the voice; called from out_device_ioproc() with buf_mutex held. */
++static OSStatus coreaudio_converter_input(AudioConverterRef converter, UInt32 *packets, AudioBufferList *list,
++                                          AudioStreamPacketDescription **descriptions, void *opaque)
++{
++    HWVoiceOut *hw = opaque;
++    size_t start = audio_ring_posb(hw->pos_emul, hw->pending_emul, hw->size_emul);
++    size_t bytes = MIN(MIN(hw->pending_emul, hw->size_emul - start), (size_t)*packets * hw->info.bytes_per_frame);
++
++    *packets = bytes / hw->info.bytes_per_frame;
++    if (!bytes) {
++        return kAudioHardwareNotRunningError; /* nothing now, more later; any error says that */
++    }
++    /* This place is given to the guest's next sound only after buf_mutex is free again, when the converter is done with it. */
++    list->mBuffers[0].mNumberChannels = hw->info.nchannels;
++    list->mBuffers[0].mData = (uint8_t *)hw->buf_emul + start;
++    list->mBuffers[0].mDataByteSize = bytes;
++    hw->pending_emul -= bytes;
++    return noErr;
++}
++
++/* frames of the voice that one round of the device takes */
++static UInt32 coreaudio_round_frames(CoreaudioVoiceOut *core)
++{
++    return core->converter ? (UInt32)(core->device_frame_size * core->hw.info.freq / core->device_rate) + 64 : core->device_frame_size;
++}
++
+ /*
+  * callback to feed audiooutput buffer. called without BQL.
+  * allowed to lock "buf_mutex", but disallowed to have any other locks.
+@@ -455,7 +573,7 @@
+     const AudioTimeStamp *inOutputTime,
+     void *hwptr)
+ {
+-    UInt32 frame_size, pending_frames;
++    UInt32 frame_size, pending_frames, round;
+     void *out = outOutputData->mBuffers[0].mData;
+     size_t out_cap = outOutputData->mBuffers[0].mDataByteSize;
+     HWVoiceOut *hw = hwptr;
+@@ -483,16 +601,48 @@
+ 
+     frame_size = core->device_frame_size;
+     len = frame_size * hw->info.bytes_per_frame;
++    round = coreaudio_round_frames(core);
+     pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
++
++    if (core->draining) {
++        /* the last round is seldom a whole one */
++        if (pending_frames < round) {
++            size_t rest = MIN(hw->size_emul - hw->pending_emul, (size_t)(round - pending_frames) * hw->info.bytes_per_frame);
++            while (rest) {
++                size_t piece = MIN(rest, hw->size_emul - hw->pos_emul);
++                memset((uint8_t *)hw->buf_emul + hw->pos_emul, 0, piece);
++                hw->pos_emul = (hw->pos_emul + piece) % hw->size_emul;
++                hw->pending_emul += piece;
++                rest -= piece;
++            }
++            pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
++        }
++    } else if (pending_frames < round) {
++        if (!core->filling && !core->silent_frames) {
++            core->store_ms = MIN(core->store_ms + 50, COREAUDIO_STORE_TOP_MS);
++        }
++        core->filling = true;
++    } else if (core->filling && hw->pending_emul >= coreaudio_store_bytes(core)) {
++        core->filling = false;
++    }
+ 
+     /* if there are not enough samples, zero-fill cleanly and count as silence */
+-    if (pending_frames < frame_size) {
++    if (pending_frames < round || (core->filling && !core->draining)) {
+         size_t zero_len = MIN(len, out_cap);
+         if (out && zero_len) {
+             memset(out, 0, zero_len);
+         }
+         inInputTime = 0;
+         audible = false;
++    } else if (core->converter) {
++        AudioBufferList list = { 1, { { hw->info.nchannels, len, out } } };
++        UInt32 frames = frame_size;
++
++        AudioConverterFillComplexBuffer(core->converter, coreaudio_converter_input, hw, &frames, &list, NULL);
++        if (frames < frame_size) {
++            memset((uint8_t *)out + (size_t)frames * hw->info.bytes_per_frame, 0, (size_t)(frame_size - frames) * hw->info.bytes_per_frame);
++        }
++        audible = coreaudio_pcm_f32_is_audible(out, len);
+     } else {
+         uint8_t *out_start = out;
+         uint8_t *out_cur = out;
+@@ -514,15 +664,12 @@
+         }
+         audible = coreaudio_pcm_f32_is_audible(out_start, len);
+     }
+-
+     if (audible) {
+         core->silent_frames = 0;
+         core->suspend_requested = false;
+-    } else if (coreaudio_silence_suspend_enabled() &&
++    } else if ((coreaudio_silence_suspend_enabled() || core->draining) &&
+                core->enabled && !core->coreaudio_suspended) {
+-        uint64_t threshold_frames = hw->info.freq > 0 ?
+-            ((uint64_t)hw->info.freq * COREAUDIO_SILENCE_SUSPEND_MS / 1000u) :
+-            24000u;
++        uint64_t threshold_frames = (uint64_t)core->device_rate * COREAUDIO_SILENCE_SUSPEND_MS / 1000u;
+         core->silent_frames += frame_size;
+         if (core->silent_frames >= threshold_frames &&
+             !core->suspend_requested && core->suspend_bh) {
+@@ -535,6 +682,17 @@
+     return 0;
+ }
+ 
++static OSStatus handle_device_rate_change(AudioObjectID in_object_id, UInt32 in_number_addresses,
++                                          const AudioObjectPropertyAddress *in_addresses, void *in_client_data)
++{
++    CoreaudioVoiceOut *core = in_client_data;
++
++    if (core->rate_bh) {
++        qemu_bh_schedule(core->rate_bh);
++    }
++    return 0;
++}
++
+ static OSStatus init_out_device(CoreaudioVoiceOut *core)
+ {
+     AudioDeviceID device_id;
+@@ -542,8 +700,11 @@
+     AudioValueRange value_range;
+     OSStatus status;
+     UInt32 device_frame_size;
++    Float64 device_rate = 0;
++    AudioConverterRef converter = NULL;
++    int frame_size_setting;
+ 
+-    AudioStreamBasicDescription stream_basic_description = {
++    AudioStreamBasicDescription voice_description, stream_basic_description = {
+         .mBitsPerChannel = audio_format_bits(core->hw.info.af),
+         .mBytesPerFrame = core->hw.info.bytes_per_frame,
+         .mBytesPerPacket = core->hw.info.bytes_per_frame,
+@@ -577,16 +738,26 @@
+         return status;
+     }
+ 
+-    if (value_range.mMinimum > core->frame_size_setting) {
++    /*
++     * The device keeps its rate: it belongs to the whole Mac, and not every device has the one of the voice. AirPods have 24000 and 48000 Hz
++     * only, and take any other rate without an error, but then ask for 48000 samples a second all the same.
++     */
++    status = coreaudio_get_device_rate(device_id, &device_rate);
++    if (status != kAudioHardwareNoError || device_rate < 1) {
++        device_rate = core->hw.info.freq;
++    }
++    frame_size_setting = MAX(1, core->frame_size_setting * device_rate / core->hw.info.freq);
++
++    if (value_range.mMinimum > frame_size_setting) {
+         device_frame_size = value_range.mMinimum;
+         warn_report("coreaudio: Upsizing buffer frames to %f",
+                     value_range.mMinimum);
+-    } else if (value_range.mMaximum < core->frame_size_setting) {
++    } else if (value_range.mMaximum < frame_size_setting) {
+         device_frame_size = value_range.mMaximum;
+         warn_report("coreaudio: Downsizing buffer frames to %f",
+                     value_range.mMaximum);
+     } else {
+-        device_frame_size = core->frame_size_setting;
++        device_frame_size = frame_size_setting;
+     }
+ 
+     /* set Buffer Frame Size */
+@@ -612,7 +783,9 @@
+         return status;
+     }
+ 
+-    /* set Samplerate */
++    /* the format of the voice, at the rate of the device */
++    voice_description = stream_basic_description;
++    stream_basic_description.mSampleRate = device_rate;
+     status = coreaudio_set_out_streamformat(device_id,
+                                             &stream_basic_description);
+     if (status == kAudioHardwareBadObjectError) {
+@@ -623,6 +796,14 @@
+                                   "Could not set samplerate %lf",
+                                   stream_basic_description.mSampleRate);
+         return status;
++    }
++
++    if (device_rate != core->hw.info.freq) {
++        status = AudioConverterNew(&voice_description, &stream_basic_description, &converter);
++        if (status != noErr) {
++            coreaudio_playback_logerr(status, "Could not convert to %lf Hz", device_rate);
++            return status;
++        }
+     }
+ 
+     /*
+@@ -640,21 +821,28 @@
+                                        out_device_ioproc,
+                                        &core->hw,
+                                        &ioprocid);
+-    if (status == kAudioHardwareBadDeviceError) {
+-        return 0;
+-    }
+     if (status != kAudioHardwareNoError || ioprocid == NULL) {
++        if (converter) {
++            AudioConverterDispose(converter);
++        }
++        if (status == kAudioHardwareBadDeviceError) {
++            return 0;
++        }
+         coreaudio_playback_logerr(status, "Could not set IOProc");
+         return status;
+     }
+ 
+     core->device_id = device_id;
+     core->device_frame_size = device_frame_size;
+-    core->hw.samples = core->buffer_count * core->device_frame_size;
++    core->device_rate = device_rate;
++    core->converter = converter;
++    AudioObjectAddPropertyListener(device_id, &device_rate_addr, handle_device_rate_change, core);
++    core->hw.samples = core->buffer_count * MAX(core->frame_size_setting, coreaudio_round_frames(core));
+     audio_generic_initialize_buffer_out(&core->hw);
+     core->ioprocid = ioprocid;
+     core->silent_frames = 0;
+     core->suspend_requested = false;
++    core->filling = true;
+     if (core->coreaudio_suspended) {
+         audio_rate_start(&core->suspend_rate);
+     }
+@@ -667,6 +855,8 @@
+     OSStatus status;
+     UInt32 isrunning;
+ 
++    AudioObjectRemovePropertyListener(core->device_id, &device_rate_addr, handle_device_rate_change, core);
++
+     /* stop playback */
+     status = coreaudio_get_out_isrunning(core->device_id, &isrunning);
+     if (status != kAudioHardwareBadObjectError) {
+@@ -689,7 +879,14 @@
+     if (status != kAudioHardwareBadDeviceError && status != kAudioHardwareNoError) {
+         coreaudio_logerr(status, "Could not remove IOProc");
+     }
+-    core->device_id = kAudioDeviceUnknown;
++    if (!coreaudio_voice_out_buf_lock(core, "fini_out_device")) {
++        core->device_id = kAudioDeviceUnknown; /* a last out_device_ioproc() returns at once */
++        if (core->converter) {
++            AudioConverterDispose(core->converter);
++            core->converter = NULL;
++        }
++        coreaudio_voice_out_buf_unlock(core, "fini_out_device");
++    }
+ }
+ 
+ static void update_out_device_playback_state(CoreaudioVoiceOut *core)
+@@ -727,6 +924,23 @@
+     }
+ }
+ 
++/* AirPods go from 48000 to 24000 Hz while a program on the Mac uses their microphone, and back. */
++static void coreaudio_rate_bh_cb(void *opaque)
++{
++    CoreaudioVoiceOut *core = opaque;
++    Float64 rate;
++
++    if (core->device_id == kAudioDeviceUnknown || coreaudio_get_device_rate(core->device_id, &rate) != kAudioHardwareNoError ||
++        rate == core->device_rate) {
++        return;
++    }
++    fini_out_device(core);
++    init_out_device(core);
++    if (core->device_id) {
++        update_out_device_playback_state(core);
++    }
++}
++
+ /* called without BQL. */
+ static OSStatus handle_voice_out_change(
+     AudioObjectID in_object_id,
+@@ -768,7 +982,9 @@
+         return -1;
+     }
+ 
++    core->store_ms = COREAUDIO_STORE_MS;
+     core->suspend_bh = qemu_bh_new(coreaudio_suspend_bh_cb, core);
++    core->rate_bh = qemu_bh_new(coreaudio_rate_bh_cb, core);
+     core->silent_frames = 0;
+     core->suspend_requested = false;
+     core->coreaudio_suspended = false;
+@@ -793,6 +1009,8 @@
+                                   "Could not listen to voice property change");
+         qemu_bh_delete(core->suspend_bh);
+         core->suspend_bh = NULL;
++        qemu_bh_delete(core->rate_bh);
++        core->rate_bh = NULL;
+         return -1;
+     }
+ 
+@@ -807,6 +1025,8 @@
+         }
+         qemu_bh_delete(core->suspend_bh);
+         core->suspend_bh = NULL;
++        qemu_bh_delete(core->rate_bh);
++        core->rate_bh = NULL;
+         return -1;
+     }
+ 
+@@ -832,6 +1052,8 @@
+     if (core->suspend_bh) {
+         qemu_bh_delete(core->suspend_bh);
+         core->suspend_bh = NULL;
++        qemu_bh_delete(core->rate_bh);
++        core->rate_bh = NULL;
+     }
+ 
+     /* destroy mutex */
+@@ -846,10 +1068,24 @@
+     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+ 
+     if (!coreaudio_voice_out_buf_lock(core, "coreaudio_enable_out")) {
++        /* coreaudio_suspend_bh_cb() stops the device, when the rest has been played and nothing new came for a while. */
++        bool rest = !enable && core->enabled && !core->coreaudio_suspended && core->device_id != kAudioDeviceUnknown;
++
+         core->silent_frames = 0;
+         core->suspend_requested = false;
+         core->coreaudio_suspended = false;
++        core->filling = true;
++        if (enable && !core->draining) {
++            core->store_ms = COREAUDIO_STORE_MS;
++        }
++        core->draining = rest;
++        if (!enable && !rest) {
++            hw->pending_emul = 0;
++        }
+         coreaudio_voice_out_buf_unlock(core, "coreaudio_enable_out");
++        if (rest) {
++            return;
++        }
+     }
+     core->enabled = enable;
+     update_out_device_playback_state(core);
+--- a/src/qemu/hw/usb/hcd-xhci.c
++++ b/src/qemu/hw/usb/hcd-xhci.c
+@@ -1817,9 +1817,16 @@
+     } else {
+         xfer->mfindex_kick = ((xfer->trbs[0].control >> TRB_TR_FRAMEID_SHIFT)
+                               & TRB_TR_FRAMEID_MASK) << 3;
+-        xfer->mfindex_kick |= mfindex & ~0x3fff;
+-        if (xfer->mfindex_kick + 0x100 < mfindex) {
++        xfer->mfindex_kick |= mfindex & ~0x3fffULL;
++        /*
++         * The frame number comes round every 2 seconds, so it means the nearest such frame, before or after now. One that is past goes out at
++         * once. It used to wait for the next round when it was 32 ms late, or late by anything while the number began again at 0: a USB
++         * sound card was silent for 2 seconds then.
++         */
++        if (xfer->mfindex_kick + 0x2000 < mfindex) {
+             xfer->mfindex_kick += 0x4000;
++        } else if (xfer->mfindex_kick > mfindex + 0x2000 && xfer->mfindex_kick >= 0x4000) {
++            xfer->mfindex_kick -= 0x4000;
+         }
+     }
+ }
+--- a/src/qemu/meson.build
++++ b/src/qemu/meson.build
+@@ -1807,7 +1807,7 @@
+ 
+ coreaudio = not_found
+ if not get_option('coreaudio').auto() or (host_os == 'darwin' and have_system)
+-  coreaudio = dependency('appleframeworks', modules: 'CoreAudio',
++  coreaudio = dependency('appleframeworks', modules: ['CoreAudio', 'AudioToolbox'],
+                          required: get_option('coreaudio'))
+ endif
+ 
+--- a/src/app/start-vm
++++ b/src/app/start-vm
+@@ -126,7 +126,8 @@
+        extra+=(-netdev "$nd" -device "$nic,id=net,netdev=n0,mac=$MAC") ;;
+   off) extra+=(-nic none) ;;
+ esac
+-[[ $SOUND == on ]] && extra+=(-audiodev coreaudio,id=a0,out.buffer-length=46440,out.buffer-count=8 -device ich9-intel-hda,id=hda -device hda-output,bus=hda.0,audiodev=a0)
++# A USB sound card: its driver in Windows has a queue. For the HDA card Windows keeps only 20 ms ready, and plays an old piece again when it is late.
++[[ $SOUND == on ]] && extra+=(-audiodev coreaudio,id=a0,out.frequency=48000,out.buffer-length=20000,out.buffer-count=50 -device usb-audio,bus=xhci.0,audiodev=a0,buffer=19200)
+ [[ $SYSTEM == windows && $DRIVER_CD == on && -f drivers/VMware-tools-windows.iso ]] && extra+=(-drive id=cd0,if=none,media=cdrom,format=raw,readonly=on,file=drivers/VMware-tools-windows.iso -device ide-cd,drive=cd0,bus=ide.1)
+ # The CD drive; WVM changes the CD in it while Windows runs. The disk starts first, so an installed Windows starts even with the CD of Setup in.
+ [[ -z "$INSTALL_CD" || -f "$INSTALL_CD" && -r "$INSTALL_CD" ]] || die "The ISO in the CD drive is missing. Connect its drive or take the CD out: $INSTALL_CD"

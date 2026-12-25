@@ -1,0 +1,248 @@
+#version 460
+
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_scalar_block_layout : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+
+// Helper passes for emulated geometry shaders and stream output, see
+// dxvk_gs_emulation.h. The merged shader does the actual work.
+
+#define MODE_PREPARE  0   /* Read draw parameters written by the GPU */
+#define MODE_SCAN     1   /* Sum up primitive counts within a workgroup */
+#define MODE_COMMIT   2   /* Compute offsets, update counters and queries */
+
+#define SOURCE_DRAW         1
+#define SOURCE_DRAW_INDEXED 2
+#define SOURCE_COUNTER      3
+
+#define GROUP_SIZE 64
+
+layout(local_size_x = GROUP_SIZE) in;
+
+layout(buffer_reference, buffer_reference_align = 4, scalar)
+buffer Dwords { uint data[]; };
+
+layout(buffer_reference, buffer_reference_align = 8, scalar)
+writeonly buffer QueryResult { uint64_t written; uint64_t needed; };
+
+// Must match DxvkGsEmulationData
+layout(buffer_reference, buffer_reference_align = 8, scalar)
+buffer DrawData {
+  uint64_t  indexAddress;
+  uint      indexLimit;
+  uint      indexType;
+  uint      firstIndex;
+  int       vertexOffset;
+  uint      firstInstance;
+  uint      isStrip;
+  uint      primitiveCount;
+  uint      primitiveRestart;
+  uint      indexBias;
+  uint      reserved;
+  uint      drawArgs[4];
+};
+
+// Must match DxvkGsEmulationXfbBuffer
+struct XfbBuffer {
+  uint64_t  address;
+  uint64_t  counterAddress;
+  uint      size;
+  uint      stride;
+  uint      stream;
+  uint      offset;
+};
+
+// Must match DxvkGsEmulationXfbData
+layout(buffer_reference, buffer_reference_align = 8, scalar)
+buffer XfbData {
+  uint64_t  countAddress;
+  uint      prefixOffset;
+  uint      sumOffset;
+  uint      invocations;
+  uint      maxInvocations;
+  uint      gsInstances;
+  uint      streamCount;
+  uint      isFixed;
+  uint      outputVertices;
+  uint      pointsPerPrimitive;
+  uint      reserved;
+  uint      fixedPrimitives[4];
+  uint      capacity[4];
+  uint      dispatchArgs[4];
+  uint64_t  queryAddress[4];
+  XfbBuffer buffers[4];
+};
+
+// Must match DxvkGsEmulationArgs
+layout(push_constant, scalar)
+uniform Args {
+  DrawData  drawData;
+  XfbData   xfbData;
+  Dwords    source;
+  uint      sourceType;
+  uint      mode;
+  uint      inputVertices;
+  uint      isStrip;
+  uint      invocationsPerPrimitive;
+  uint      pointsPerPrimitive;
+  uint      counterDivisor;
+  uint      counterBias;
+};
+
+
+uint computePrimitiveCount(uint vertices) {
+  if (isStrip == 0u)
+    return vertices / inputVertices;
+
+  uint extra = inputVertices == 6u ? 4u : inputVertices - 1u;
+  return (max(vertices, extra) - extra) / (inputVertices == 6u ? 2u : 1u);
+}
+
+
+void prepare() {
+  uint vertices = 0u;
+  uint instances = 0u;
+  uint first = 0u;
+  int vertexOffset = 0;
+  uint firstInstance = 0u;
+
+  if (sourceType == SOURCE_COUNTER) {
+    uint size = source.data[0];
+    vertices = (max(size, counterBias) - counterBias) / max(counterDivisor, 1u);
+    instances = 1u;
+  } else {
+    vertices = source.data[0];
+    instances = source.data[1];
+    first = source.data[2];
+
+    if (sourceType == SOURCE_DRAW_INDEXED) {
+      vertexOffset = int(source.data[3]);
+      firstInstance = source.data[4];
+    } else {
+      firstInstance = source.data[3];
+    }
+  }
+
+  uint primitives = computePrimitiveCount(vertices) * pointsPerPrimitive;
+
+  if (invocationsPerPrimitive != 0u)
+    primitives = min(primitives, 0xffffffffu / invocationsPerPrimitive);
+
+  drawData.firstIndex = first;
+  drawData.vertexOffset = vertexOffset;
+  drawData.firstInstance = firstInstance;
+  drawData.primitiveCount = primitives;
+
+  drawData.drawArgs[0] = primitives * invocationsPerPrimitive;
+  drawData.drawArgs[1] = instances;
+  drawData.drawArgs[2] = 0u;
+  drawData.drawArgs[3] = 0u;
+
+  if (uint64_t(xfbData) != 0ul) {
+    uint64_t total = uint64_t(primitives) * uint64_t(instances) * uint64_t(xfbData.gsInstances);
+    uint invocations = uint(min(total, uint64_t(xfbData.maxInvocations)));
+
+    xfbData.invocations = invocations;
+    xfbData.dispatchArgs[0] = (invocations + GROUP_SIZE - 1u) / GROUP_SIZE;
+    xfbData.dispatchArgs[1] = 1u;
+    xfbData.dispatchArgs[2] = 1u;
+  }
+}
+
+
+void scan() {
+  // The merged shader writes zeroes for the remaining invocations of the last group
+  Dwords counts = Dwords(xfbData.countAddress);
+
+  uint streamCount = xfbData.streamCount;
+  uint first = gl_WorkGroupID.x * GROUP_SIZE;
+
+  for (uint s = 0u; s < streamCount; s++) {
+    uint sum = 0u;
+
+    for (uint i = 0u; i < gl_LocalInvocationIndex; i++)
+      sum += counts.data[(first + i) * streamCount + s];
+
+    counts.data[xfbData.prefixOffset + gl_GlobalInvocationID.x * streamCount + s] = sum;
+
+    if (gl_LocalInvocationIndex == GROUP_SIZE - 1u) {
+      counts.data[xfbData.sumOffset + gl_WorkGroupID.x * streamCount + s] = sum
+        + counts.data[gl_GlobalInvocationID.x * streamCount + s];
+    }
+  }
+}
+
+
+void commit() {
+  Dwords counts = Dwords(xfbData.countAddress);
+
+  uint streamCount = xfbData.streamCount;
+  uint groupCount = (xfbData.invocations + GROUP_SIZE - 1u) / GROUP_SIZE;
+
+  for (uint s = 0u; s < streamCount; s++) {
+    uint total = 0u;
+
+    if (xfbData.isFixed != 0u) {
+      total = xfbData.invocations * xfbData.fixedPrimitives[s];
+    } else {
+      for (uint i = 0u; i < groupCount; i++) {
+        uint index = xfbData.sumOffset + i * streamCount + s;
+        uint sum = counts.data[index];
+        counts.data[index] = total;
+        total += sum;
+      }
+    }
+
+    // Only write primitives that fit into all buffers of the stream
+    uint capacity = 0xffffffffu;
+    bool hasBuffer = false;
+
+    for (uint i = 0u; i < 4u; i++) {
+      if (xfbData.buffers[i].address == 0ul || xfbData.buffers[i].stream != s)
+        continue;
+
+      uint size = xfbData.buffers[i].size;
+      uint offset = Dwords(xfbData.buffers[i].counterAddress).data[0];
+      uint primitiveSize = xfbData.buffers[i].stride * xfbData.outputVertices;
+
+      xfbData.buffers[i].offset = offset;
+      capacity = min(capacity, (max(size, offset) - offset) / max(primitiveSize, 1u));
+      hasBuffer = true;
+    }
+
+    if (!hasBuffer)
+      capacity = 0u;
+
+    // Vertex shader outputs are written one vertex at a time
+    capacity -= capacity % xfbData.pointsPerPrimitive;
+    xfbData.capacity[s] = capacity;
+
+    uint written = min(total, capacity);
+
+    for (uint i = 0u; i < 4u; i++) {
+      if (xfbData.buffers[i].address == 0ul || xfbData.buffers[i].stream != s)
+        continue;
+
+      Dwords(xfbData.buffers[i].counterAddress).data[0] = xfbData.buffers[i].offset
+        + written * xfbData.buffers[i].stride * xfbData.outputVertices;
+    }
+
+    if (xfbData.queryAddress[s] != 0ul) {
+      QueryResult result = QueryResult(xfbData.queryAddress[s]);
+      result.written = uint64_t(written / xfbData.pointsPerPrimitive);
+      result.needed = uint64_t(total / xfbData.pointsPerPrimitive);
+    }
+  }
+}
+
+
+void main() {
+  if (mode == MODE_SCAN) {
+    scan();
+  } else if (gl_GlobalInvocationID.x == 0u) {
+    if (mode == MODE_PREPARE)
+      prepare();
+    else
+      commit();
+  }
+}

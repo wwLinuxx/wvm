@@ -1,0 +1,5134 @@
+--- a/src/dxvk/src/d3d11/d3d11_buffer.cpp
++++ b/src/dxvk/src/d3d11/d3d11_buffer.cpp
+@@ -53,6 +53,13 @@
+       info.usage  |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT;
+       info.stages |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+       info.access |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
++
++      if (!m_parent->GetDXVKDevice()->features().extTransformFeedback.transformFeedback) {
++        // Compute shaders write the buffer
++        info.usage = (info.usage & ~VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT) | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++        info.stages = (info.stages & ~VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT) | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++        info.access = (info.access & ~VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT) | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++      }
+     }
+     
+     if (pDesc->BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+@@ -387,6 +394,15 @@
+                 | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT
+                 | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+     info.debugName = "SO counter";
++
++    if (!device->features().extTransformFeedback.transformFeedback) {
++      // Compute shaders update the counter
++      info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
++                 | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++      info.access = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
++                  | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++    }
+ 
+     return device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+   }
+--- a/src/dxvk/src/d3d11/d3d11_device.cpp
++++ b/src/dxvk/src/d3d11/d3d11_device.cpp
+@@ -780,6 +780,9 @@
+     } catch (const DxvkError& e) {
+       Logger::err(e.message());
+       return E_INVALIDARG;
++    } catch (const std::exception& e) {
++      Logger::err(str::format("D3D11: Failed to read shader signature: ", e.what()));
++      return E_INVALIDARG;
+     }
+   }
+   
+@@ -849,7 +852,9 @@
+     InitReturnPtr(ppGeometryShader);
+     D3D11CommonShader module;
+ 
+-    if (!m_dxvkDevice->features().extTransformFeedback.transformFeedback)
++    // Stream output is emulated along with geometry shaders
++    if (!m_dxvkDevice->features().extTransformFeedback.transformFeedback
++     && m_dxvkDevice->features().core.features.geometryShader)
+       return DXGI_ERROR_INVALID_CALL;
+ 
+     // Zero-init some counterss so that we can increment
+@@ -1729,7 +1734,7 @@
+ 
+     auto properties = m_dxvkDevice->getFormatLimits(formatQuery);
+ 
+-    if (properties && (properties->sampleCounts & sampleCountFlag))
++    if (properties && (properties->sampleCounts & util::pickSampleCount(sampleCountFlag, properties->sampleCounts)))
+       *pNumQualityLevels = 1;
+     return S_OK;
+   }
+@@ -2040,7 +2045,7 @@
+     const DxvkShaderHash&         ShaderKey,
+     const void*                   pShaderBytecode,
+           size_t                  BytecodeLength,
+-    const DxvkIrShaderCreateInfo& ModuleInfo) {
++    const DxvkIrShaderCreateInfo& ModuleInfo) try {
+     if (!BytecodeLength || !pShaderBytecode)
+       return E_INVALIDARG;
+ 
+@@ -2250,6 +2255,9 @@
+ 
+     *pShaderModule = std::move(commonShader);
+     return S_OK;
++  } catch (const std::exception& e) {
++    Logger::err(str::format("D3D11: Failed to read shader: ", e.what()));
++    return E_INVALIDARG;
+   }
+ 
+ 
+--- a/src/dxvk/src/d3d11/d3d11_query.cpp
++++ b/src/dxvk/src/d3d11/d3d11_query.cpp
+@@ -246,6 +246,10 @@
+           UINT                              GetDataFlags) {
+     if (m_state != D3D11_VK_QUERY_ENDED)
+       return DXGI_ERROR_INVALID_CALL;
++
++    // Nothing more comes from a lost device, so nobody must wait for it
++    if (m_parent->GetDeviceRemovedReason() != S_OK)
++      return DXGI_ERROR_DEVICE_REMOVED;
+ 
+     if (m_resetCtr != 0u)
+       return S_FALSE;
+--- a/src/dxvk/src/d3d11/d3d11_shader.cpp
++++ b/src/dxvk/src/d3d11/d3d11_shader.cpp
+@@ -19,8 +19,9 @@
+       const DxvkIrShaderCreateInfo& ModuleInfo,
+       const void*                   pShaderBytecode,
+             size_t                  BytecodeLength,
+-            bool                    LowerIcb)
+-    : m_key(ShaderKey), m_info(ModuleInfo), m_lowerIcb(LowerIcb) {
++            bool                    LowerIcb,
++            bool                    HasCullDistance)
++    : m_key(ShaderKey), m_info(ModuleInfo), m_lowerIcb(LowerIcb), m_hasCullDistance(HasCullDistance) {
+       m_dxbc.resize(BytecodeLength);
+       std::memcpy(m_dxbc.data(), pShaderBytecode, BytecodeLength);
+     }
+@@ -41,6 +42,7 @@
+       options.classInstanceRegisterSpace = 0u;
+       options.classInstanceRegisterIndex = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT + 1u;
+       options.limitTessFactor = true;
++      options.cullDistanceAsClipDistance = !m_hasCullDistance;
+ 
+       dxbc_spv::dxbc::Container container(m_dxbc.data(), m_dxbc.size());
+ 
+@@ -64,6 +66,10 @@
+       }
+     }
+ 
++    VkShaderStageFlagBits getStage() const {
++      return m_key.stage();
++    }
++
+     uint32_t determineResourceIndex(
+             dxbc_spv::ir::ShaderStage stage,
+             dxbc_spv::ir::ScalarType  type,
+@@ -92,6 +98,13 @@
+ 
+     std::string getDebugName() const {
+       return m_key.toString();
++    }
++
++    bool isPassthroughGs() const {
++      dxbc_spv::dxbc::Container container(m_dxbc.data(), m_dxbc.size());
++
++      return m_key.stage() == VK_SHADER_STAGE_GEOMETRY_BIT
++          && dxbc_spv::dxbc::Parser(container.getCodeChunk()).getShaderInfo().getType() != dxbc_spv::dxbc::ShaderType::eGeometry;
+     }
+ 
+   private:
+@@ -102,6 +115,7 @@
+     DxvkIrShaderCreateInfo  m_info;
+ 
+     bool                    m_lowerIcb = false;
++    bool                    m_hasCullDistance = true;
+ 
+     struct BuiltInInfo {
+       dxbc_spv::ir::BuiltIn builtIn;
+@@ -241,6 +255,11 @@
+     const D3D11ShaderIcbInfo&     Icb) {
+     constexpr size_t MaxEmbeddedIcbSize = 64u;
+ 
++    // Without geometry shaders in the device, vertex and
++    // geometry shaders may be merged when they are used
++    bool emulateGs = !pDevice->GetDXVKDevice()->features().core.features.geometryShader
++      && (ShaderKey.stage() == VK_SHADER_STAGE_VERTEX_BIT || ShaderKey.stage() == VK_SHADER_STAGE_GEOMETRY_BIT);
++
+     // Create icb if lowering is required
+     size_t icbSizeInBytes = Icb.size * sizeof(*Icb.data);
+ 
+@@ -252,6 +271,11 @@
+                   | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+       info.stages = VK_PIPELINE_STAGE_2_TRANSFER_BIT
+                   | util::pipelineStages(ShaderKey.stage());
++
++      // The vertex stage reads this if geometry shaders are emulated
++      if (emulateGs)
++        info.stages |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
++
+       info.access = VK_ACCESS_UNIFORM_READ_BIT
+                   | VK_ACCESS_TRANSFER_READ_BIT
+                   | VK_ACCESS_TRANSFER_WRITE_BIT;
+@@ -266,12 +290,18 @@
+     m_shader = pDevice->GetDXVKDevice()->createCachedShader(
+       ShaderKey.toString(), ModuleInfo, nullptr);
+ 
+-    if (!m_shader) {
++    if (!m_shader || emulateGs) {
+       Rc<D3D11ShaderConverter> converter = new D3D11ShaderConverter(ShaderKey,
+-        ModuleInfo, pShaderBytecode, BytecodeLength, bool(m_buffer));
++        ModuleInfo, pShaderBytecode, BytecodeLength, bool(m_buffer),
++        pDevice->GetDXVKDevice()->features().core.features.shaderCullDistance);
+ 
+-      m_shader = pDevice->GetDXVKDevice()->createCachedShader(
+-        ShaderKey.toString(), ModuleInfo, std::move(converter));
++      if (!m_shader) {
++        m_shader = pDevice->GetDXVKDevice()->createCachedShader(
++          ShaderKey.toString(), ModuleInfo, converter);
++      }
++
++      if (emulateGs)
++        static_cast<DxvkIrShader*>(m_shader.ptr())->setConverter(converter);
+     }
+   }
+ 
+@@ -351,6 +381,9 @@
+     } catch (const DxvkError& e) {
+       Logger::err(e.message());
+       return E_INVALIDARG;
++    } catch (const std::exception& e) {
++      Logger::err(str::format("D3D11: Failed to read shader: ", e.what()));
++      return E_INVALIDARG;
+     }
+ 
+     m_modules.insert({ ShaderKey, module });
+--- a/src/dxvk/src/d3d11/d3d11_texture.cpp
++++ b/src/dxvk/src/d3d11/d3d11_texture.cpp
+@@ -67,8 +67,11 @@
+       imageInfo.sharing.handle = hSharedHandle;
+     }
+ 
+-    if (!pDevice->GetOptions()->disableMsaa)
++    if (!pDevice->GetOptions()->disableMsaa) {
+       DecodeSampleCount(m_desc.SampleDesc.Count, &imageInfo.sampleCount);
++      imageInfo.sampleCount = util::pickSampleCount(imageInfo.sampleCount,
++        m_device->GetDXVKDevice()->properties().core.properties.limits.framebufferColorSampleCounts);
++    }
+ 
+     if ((m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && IsR32UavCompatibleFormat(m_desc.Format)) {
+       formatFamily.Add(formatInfo.Format);
+--- a/src/dxvk/src/d3d9/d3d9_adapter.cpp
++++ b/src/dxvk/src/d3d9/d3d9_adapter.cpp
+@@ -292,6 +292,8 @@
+       availableFlags = properties.core.properties.limits.framebufferDepthSampleCounts;
+     else
+       availableFlags = properties.core.properties.limits.framebufferColorSampleCounts;
++
++    sampleFlags = util::pickSampleCount(VkSampleCountFlagBits(sampleFlags), availableFlags);
+ 
+     if (!(availableFlags & sampleFlags) && dst.Format != VK_FORMAT_UNDEFINED) {
+       // Adreno 7XX GPUs cannot report general support for 8x MSAA because they do not support it for 128 bit formats.
+--- a/src/dxvk/src/d3d9/d3d9_common_texture.cpp
++++ b/src/dxvk/src/d3d9/d3d9_common_texture.cpp
+@@ -444,6 +444,8 @@
+     }
+ 
+     DecodeMultiSampleType(m_desc.MultiSample, m_desc.MultisampleQuality, &imageInfo.sampleCount);
++    imageInfo.sampleCount = util::pickSampleCount(imageInfo.sampleCount,
++      m_device->GetDXVKDevice()->properties().core.properties.limits.framebufferColorSampleCounts);
+ 
+     // The image must be marked as mutable if it can be reinterpreted
+     // by a view with a different format. Depth-stencil formats cannot
+--- a/src/dxvk/src/d3d9/d3d9_device.cpp
++++ b/src/dxvk/src/d3d9/d3d9_device.cpp
+@@ -222,6 +222,10 @@
+ 
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::TestCooperativeLevel() {
+     D3D9DeviceLock lock = LockDevice();
++
++    // The emulated graphics card asks this to find out about a lost GPU
++    if (unlikely(m_dxvkDevice->getDeviceStatus() != VK_SUCCESS))
++      return D3DERR_DEVICEHUNG;
+ 
+     // Equivelant of D3D11/DXGI present tests. We can always present.
+     if (likely(m_deviceLostState == D3D9DeviceLostState::Ok)) {
+@@ -7900,7 +7904,7 @@
+           D3D9CommonShader*       pShaderModule,
+           size_t*                 pBytecodeLength,
+           D3D9ShaderType          ShaderType,
+-    const DWORD*                  pShaderBytecode) {
++    const DWORD*                  pShaderBytecode) try {
+ 
+     if (!pShaderBytecode)
+       return D3DERR_INVALIDCALL;
+@@ -8048,6 +8052,9 @@
+     *pShaderModule   = std::move(commonShader);
+     *pBytecodeLength = bytecodeLength;
+     return D3D_OK;
++  } catch (const std::exception& e) {
++    Logger::err(str::format("CreateShaderModule: Failed to read shader: ", e.what()));
++    return D3DERR_INVALIDCALL;
+   }
+ 
+ 
+--- a/src/dxvk/src/d3d9/d3d9_query.cpp
++++ b/src/dxvk/src/d3d9/d3d9_query.cpp
+@@ -134,6 +134,10 @@
+     if (unlikely(m_parent->IsDeviceLost())) {
+       return flush ? D3DERR_DEVICELOST : S_FALSE;
+     }
++
++    // Nothing more comes from a lost device, so nobody must wait for it
++    if (unlikely(m_parent->GetDXVKDevice()->getDeviceStatus() != VK_SUCCESS))
++      return D3DERR_DEVICELOST;
+ 
+     if (m_state == D3D9_VK_QUERY_CACHED) {
+       // Query data was already retrieved once.
+--- a/src/dxvk/src/d3d9/d3d9_shader.cpp
++++ b/src/dxvk/src/d3d9/d3d9_shader.cpp
+@@ -1128,6 +1128,10 @@
+ 
+       D3D9ShaderLowerLegacyInputPass lowerLegacyPass(builder, m_options, m_analysis);
+       lowerLegacyPass.run();
++    }
++
++    VkShaderStageFlagBits getStage() const {
++      return m_key.stage();
+     }
+ 
+     uint32_t determineResourceIndex(
+--- a/src/dxvk/src/d3d9/d3d9_swvp_emu.cpp
++++ b/src/dxvk/src/d3d9/d3d9_swvp_emu.cpp
+@@ -159,6 +159,10 @@
+       // Rewrite UAV op with proper type
+       builder.rewriteOp(uav, ir::Op(builder.getOp(uav)).setType(uavType.addArrayDimension(0u)));
+       builder.add(ir::Op::FunctionEnd());
++    }
++
++    VkShaderStageFlagBits getStage() const {
++      return m_key.stage();
+     }
+ 
+     uint32_t determineResourceIndex(
+--- a/src/dxvk/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/src/dxvk/dxvk_cmdlist.cpp
+@@ -94,6 +94,26 @@
+ 
+     this->reset();
+     return vr;
++  }
++
++
++  bool testGpuError(const char* kind) {
++    static const std::string setting = env::getEnvVar("DXVK_TEST_GPU_ERROR");
++    static std::atomic<uint32_t> s_count = { 0u };
++
++    if (likely(setting.empty()) || setting.compare(0u, 4u, kind))
++      return false;
++
++    char* next = nullptr;
++    uint32_t count = ++s_count;
++    uint32_t first = std::strtoul(setting.c_str() + 4u, &next, 10);
++    uint32_t every = std::strtoul(next, nullptr, 10);
++
++    if (count < first || (every ? (count - first) % every : count - first))
++      return false;
++
++    Logger::warn(str::format("DXVK_TEST_GPU_ERROR: ", kind));
++    return true;
+   }
+ 
+ 
+@@ -256,11 +276,43 @@
+   }
+ 
+ 
+-  VkResult DxvkCommandList::waitCompletionFence() {
++  void DxvkCommandList::setGpuEvents() {
++    for (const auto& event : m_gpuEvents)
++      m_vkd->vkSetEvent(m_vkd->device(), event->handle());
++
++    m_gpuEvents.clear();
++  }
++
++
++  void DxvkCommandList::signalSemaphores(
++    const DxvkTimelineSemaphores&       semaphores,
++    const DxvkTimelineSemaphoreValues&  timelines) {
++    auto signal = [this] (VkSemaphore semaphore, uint64_t value) {
++      uint64_t current = 0u;
++
++      if (!semaphore || m_vkd->vkGetSemaphoreCounterValue(m_vkd->device(), semaphore, &current) || current >= value)
++        return;
++
++      VkSemaphoreSignalInfo info = { VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO };
++      info.semaphore = semaphore;
++      info.value = value;
++
++      m_vkd->vkSignalSemaphore(m_vkd->device(), &info);
++    };
++
++    signal(semaphores.graphics, timelines.graphics);
++    signal(semaphores.transfer, timelines.transfer);
++
++    for (const auto& entry : m_signalSemaphores)
++      signal(entry.fence->handle(), entry.value);
++  }
++
++
++  VkResult DxvkCommandList::waitCompletionFence(uint64_t timeout) {
+     if (!m_completionFencePending)
+       return VK_SUCCESS;
+ 
+-    VkResult vr = m_vkd->vkWaitForFences(m_vkd->device(), 1, &m_completionFence, VK_TRUE, ~0ull);
++    VkResult vr = m_vkd->vkWaitForFences(m_vkd->device(), 1, &m_completionFence, VK_TRUE, timeout);
+ 
+     if (vr == VK_SUCCESS) {
+       m_vkd->vkResetFences(m_vkd->device(), 1, &m_completionFence);
+@@ -412,6 +464,9 @@
+ 
+       m_commandSubmission.signalSemaphore(semaphores.graphics,
+         ++timelines.graphics, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
++
++      if (isLast && testGpuError("drop"))
++        m_commandSubmission.reset();
+ 
+       bool extraWsiSubmit = (m_wsiSemaphores.present || m_wsiSemaphores.acquire) && isLast;
+       VkFence mainFence = (isLast && !extraWsiSubmit) ? completionFence : VK_NULL_HANDLE;
+@@ -540,6 +595,7 @@
+ 
+     // Free resources and other objects
+     // that are no longer in use
++    m_gpuEvents.clear();
+     m_objectTracker.clear();
+ 
+     // Less important stuff
+--- a/src/dxvk/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/src/dxvk/dxvk_cmdlist.h
+@@ -79,6 +79,16 @@
+   };
+   
+   /**
++   * \brief Pretends an error of the GPU, for tests
++   *
++   * DXVK_TEST_GPU_ERROR="drop N" leaves out the work of the Nth submission,
++   * as Metal does after an error. "lose N" loses the device at that point.
++   * \returns \c true if this is the submission to spoil
++   */
++  bool testGpuError(const char* kind);
++
++
++  /**
+    * \brief Queue command submission
+    *
+    * Convenience class that holds data for a single
+@@ -398,8 +408,40 @@
+      * No-op unless DXVK_MVK_COMPLETION_FENCE=1, see submit().
+      * \returns Wait status
+      */
+-    VkResult waitCompletionFence();
++    VkResult waitCompletionFence(uint64_t timeout = ~0ull);
+ 
++    /**
++     * \brief Remembers an event that this command list sets
++     */
++    void trackGpuEvent(Rc<DxvkGpuEvent> event) {
++      m_gpuEvents.push_back(std::move(event));
++    }
++
++    /**
++     * \brief Sets all events of the command list
++     *
++     * To be called when Metal is done with it. A command buffer that failed
++     * did not set them, and whoever waits for one would wait forever.
++     */
++    void setGpuEvents();
++
++    /**
++     * \brief Queries whether a completion fence was submitted
++     */
++    bool hasCompletionFence() const {
++      return m_completionFencePending;
++    }
++
++    /**
++     * \brief Signals semaphores that a failed command buffer left alone
++     *
++     * \param [in] semaphores Semaphores of the queues
++     * \param [in] timelines Values that the command list signals
++     */
++    void signalSemaphores(
++      const DxvkTimelineSemaphores&       semaphores,
++      const DxvkTimelineSemaphoreValues&  timelines);
++
+     void notifyObjects() {
+       m_objectTracker.clear();
+       m_signalTracker.notify();
+@@ -1386,6 +1428,7 @@
+ 
+     VkFence                   m_completionFence = VK_NULL_HANDLE;
+     bool                      m_completionFencePending = false;
++    std::vector<Rc<DxvkGpuEvent>> m_gpuEvents;
+ 
+     small_vector<DxvkFenceValuePair, 4> m_waitSemaphores;
+     small_vector<DxvkFenceValuePair, 4> m_signalSemaphores;
+--- a/src/dxvk/src/dxvk/dxvk_compute.cpp
++++ b/src/dxvk/src/dxvk/dxvk_compute.cpp
+@@ -103,6 +103,9 @@
+       m_shaders.cs->getCode(m_layout.getBindingMap(DxvkPipelineLayoutType::Merged), nullptr),
+       &scState.scInfo);
+ 
++    if (!stageInfo.isValid())
++      return VK_NULL_HANDLE;
++
+     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
+ 
+     if (m_device->canUseDescriptorHeap())
+--- a/src/dxvk/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/src/dxvk/dxvk_context.cpp
+@@ -68,7 +68,8 @@
+     m_execBarriers(*device, DxvkCmdBuffer::ExecBuffer),
+     m_queryManager(m_common->queryPool()),
+     m_descriptorWorker(device),
+-    m_implicitResolves(device) {
++    m_implicitResolves(device),
++    m_gsEmulationData(device, 1u << 20) {
+     // Create descriptor heap or legacy pool object,
+     // depending on feature support.
+     if (device->canUseDescriptorHeap()) {
+@@ -1001,6 +1002,35 @@
+           VkDeviceSize      counterOffset,
+           uint32_t          counterDivisor,
+           uint32_t          counterBias) {
++    if (unlikely(!m_device->features().extTransformFeedback.transformFeedback)) {
++      // The vertex count can only be computed in a shader then
++      DxvkGsEmulationDraw draw = { };
++      draw.source = DxvkGsEmulationSourceType::Counter;
++      draw.buffer = m_state.id.cntBuffer.subSlice(counterOffset, sizeof(uint32_t));
++      draw.counterDivisor = counterDivisor;
++      draw.counterBias = counterBias;
++
++      if (useGsEmulation() && drawGsEmulation<false>(1u, &draw))
++        return;
++
++      auto data = m_gsEmulationData.alloc(sizeof(DxvkGsEmulationData));
++      this->endCurrentPass(true);
++
++      DxvkGsEmulationArgs args = { };
++      args.drawData = data.getSliceInfo().gpuAddress;
++      this->prepareGsEmulationDraw(draw, args);
++
++      if (this->commitGraphicsState<false, false>()) {
++        auto argInfo = data.getSliceInfo(offsetof(DxvkGsEmulationData, drawArgs), sizeof(VkDrawIndirectCommand));
++
++        m_cmd->track(data.buffer(), DxvkAccess::Write);
++        m_cmd->cmdDrawIndirect(argInfo.buffer, argInfo.offset, 1u, 0u);
++        m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, 1u);
++      }
++
++      return;
++    }
++
+     if (this->commitGraphicsState<false, true>()) {
+       auto argInfo = m_state.id.cntBuffer.getSliceInfo();
+ 
+@@ -1660,6 +1690,26 @@
+   void DxvkContext::drawGeneric(
+           uint32_t                  count,
+     const T*                        draws) {
++    if (unlikely(useGsEmulation())) {
++      small_vector<DxvkGsEmulationDraw, 4u> emulatedDraws;
++
++      for (uint32_t i = 0u; i < count; i++) {
++        auto& draw = emulatedDraws.emplace_back();
++
++        if constexpr (Indexed) {
++          draw.args = draws[i];
++        } else {
++          draw.args.indexCount = draws[i].vertexCount;
++          draw.args.instanceCount = draws[i].instanceCount;
++          draw.args.firstIndex = draws[i].firstVertex;
++          draw.args.firstInstance = draws[i].firstInstance;
++        }
++      }
++
++      if (this->drawGsEmulation<Indexed>(count, emulatedDraws.data()))
++        return;
++    }
++
+     if (this->commitGraphicsState<Indexed, false>()) {
+       if (count == 1u) {
+         // Most common case, just emit a single draw
+@@ -1768,11 +1818,583 @@
+             batchSize = 0u;
+           }
+         }
++      }
++    }
++  }
++
++
++  bool DxvkContext::useGsEmulation() const {
++    return m_state.gp.shaders.gs && !m_device->features().core.features.geometryShader;
++  }
++
++
++  template<bool Indexed>
++  bool DxvkContext::drawGsEmulation(
++          uint32_t                  count,
++    const DxvkGsEmulationDraw*      draws) {
++    const auto& metadata = m_state.gp.shaders.gs->metadata();
++
++    if (unlikely(!m_state.gp.shaders.vs))
++      return true;
++
++    if (metadata.flags.test(DxvkShaderFlag::HasTransformFeedback)) {
++      for (uint32_t i = 0u; i < count; i++)
++        this->emulateStreamOutput<Indexed>(draws[i]);
++
++      if (metadata.rasterizedStream < 0)
++        return true;
++    }
++
++    // The regular code path takes care of draws without an actual geometry
++    // shader. This looks up the shader but does not bind anything yet.
++    if (m_flags.test(DxvkContextFlag::GpDirtyPipeline)) {
++      if (unlikely(!this->updateGraphicsPipeline()))
++        return true;
++    }
++
++    if (!m_state.gp.gsEmulation)
++      return false;
++
++    // Compute parameters of indirect draws, which must
++    // happen before any render pass is started.
++    small_vector<DxvkBufferSlice, 4u> slices;
++
++    for (uint32_t i = 0u; i < count; i++) {
++      auto& slice = slices.emplace_back();
++
++      if (draws[i].source == DxvkGsEmulationSourceType::Direct)
++        continue;
++
++      DxvkGsEmulationArgs args = { };
++      args.inputVertices = getInputVertexCount(m_state.gp.state.ia.primitiveTopology(), args.isStrip);
++      args.invocationsPerPrimitive = m_state.gp.gsEmulation->info.invocationsPerPrimitive();
++
++      if (!args.inputVertices)
++        return true;
++
++      this->endCurrentPass(true);
++
++      slice = m_gsEmulationData.alloc(sizeof(DxvkGsEmulationData));
++      args.drawData = slice.getSliceInfo().gpuAddress;
++
++      this->prepareGsEmulationDraw(draws[i], args);
++    }
++
++    if (!this->commitGraphicsState<Indexed, false>() || !m_state.gp.gsEmulation)
++      return true;
++
++    DxvkGsEmulationData data = { };
++
++    const auto& info = m_state.gp.gsEmulation->info;
++    size_t dataSize = this->setupGsEmulationData<Indexed>(info, data, false);
++
++    uint32_t invocations = info.invocationsPerPrimitive();
++
++    if (unlikely(!dataSize || !invocations))
++      return true;
++
++    for (uint32_t i = 0u; i < count; i++) {
++      bool isDirect = draws[i].source == DxvkGsEmulationSourceType::Direct;
++
++      if (isDirect) {
++        this->setGsEmulationDraw(draws[i], data);
++        data.primitiveCount = std::min(data.primitiveCount, ~0u / invocations);
++
++        if (!data.primitiveCount || !draws[i].args.instanceCount)
++          continue;
++      }
++
++      if (i && needsDrawBarriers())
++        this->commitGraphicsState<Indexed, false>();
++
++      if (isDirect)
++        slices[i] = m_gsEmulationData.alloc(dataSize);
++
++      auto address = this->uploadGsEmulationData(data, dataSize, slices[i]);
++      this->pushData(VK_SHADER_STAGE_VERTEX_BIT, 0u, sizeof(address), &address);
++      this->updatePushData<VK_PIPELINE_BIND_POINT_GRAPHICS>();
++
++      if (isDirect) {
++        m_cmd->cmdDraw(data.primitiveCount * invocations, draws[i].args.instanceCount, 0u, 0u);
++      } else {
++        auto argInfo = slices[i].getSliceInfo(offsetof(DxvkGsEmulationData, drawArgs), sizeof(VkDrawIndirectCommand));
++        m_cmd->cmdDrawIndirect(argInfo.buffer, argInfo.offset, 1u, 0u);
++      }
++
++      m_cmd->addStatCtr(DxvkStatCounter::CmdDrawCalls, 1u);
++    }
++
++    return true;
++  }
++
++
++  template<bool Indexed>
++  void DxvkContext::emulateStreamOutput(
++    const DxvkGsEmulationDraw&      draw) {
++    if (m_state.gp.shaders.tcs || m_state.gp.shaders.tes) {
++      Logger::warn("Stream output emulation: Not supported with tessellation");
++      return;
++    }
++
++    const auto* emulation = m_common->pipelineManager().createGsEmulationShader(
++      m_state.gp.shaders.vs, m_state.gp.shaders.gs, DxvkGsEmulationMode::StreamOutput);
++
++    if (!emulation || !emulation->info.streamCount)
++      return;
++
++    const auto& info = emulation->info;
++
++    // Nothing that is still pending can be reordered with this
++    this->endCurrentPass(false);
++    this->flushBarriers();
++
++    DxvkGsEmulationData data = { };
++    size_t dataSize = this->setupGsEmulationData<Indexed>(info, data, true);
++
++    if (!dataSize)
++      return;
++
++    // Without a geometry shader, all vertices are written as points
++    DxvkGsEmulationArgs args = { };
++    args.inputVertices = getInputVertexCount(m_state.gp.state.ia.primitiveTopology(), args.isStrip);
++    args.pointsPerPrimitive = info.isPassthrough ? args.inputVertices : 1u;
++
++    DxvkGsEmulationXfbData xfb = { };
++    xfb.gsInstances = info.instances;
++    xfb.streamCount = info.streamCount;
++    xfb.isFixed = info.hasFixedPrimitives && !data.primitiveRestart;
++    xfb.outputVertices = info.outputVertices;
++    xfb.pointsPerPrimitive = args.pointsPerPrimitive;
++    xfb.fixedPrimitives = info.fixedPrimitives;
++
++    // Set up buffers
++    for (uint32_t i = 0u; i < MaxNumXfbBuffers; i++) {
++      const auto& buffer = m_state.xfb.buffers[i];
++      const auto& counter = m_state.xfb.counters[i];
++
++      if (!info.bufferStrides[i] || !buffer.length() || !counter.length())
++        continue;
++
++      auto bufferInfo = buffer.getSliceInfo();
++
++      auto& e = xfb.buffers[i];
++      e.address = bufferInfo.gpuAddress;
++      e.counterAddress = counter.getSliceInfo().gpuAddress;
++      e.size = uint32_t(std::min<VkDeviceSize>(bufferInfo.size, ~0u));
++      e.stride = info.bufferStrides[i];
++      e.stream = info.bufferStreams[i];
++
++      buffer.buffer()->setXfbVertexStride(e.stride);
++    }
++
++    // Set up queries
++    std::array<DxvkBufferSlice, MaxNumXfbStreams> queries = { };
++
++    for (uint32_t i = 0u; i < info.streamCount; i++) {
++      if (m_queryManager.hasQueries(VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT, info.streams[i])) {
++        queries[i] = m_gsEmulationData.alloc(sizeof(DxvkQueryXfbStreamData));
++        xfb.queryAddress[i] = queries[i].getSliceInfo().gpuAddress;
++
++        m_cmd->track(queries[i].buffer(), DxvkAccess::Write);
++      }
++    }
++
++    // Compute number of invocations. If only the GPU knows, limit
++    // the size of the scratch buffer to something reasonable.
++    bool isDirect = draw.source == DxvkGsEmulationSourceType::Direct;
++
++    if (isDirect) {
++      this->setGsEmulationDraw(draw, data);
++
++      uint64_t invocations = uint64_t(data.primitiveCount) * args.pointsPerPrimitive;
++      data.primitiveCount = uint32_t(std::min<uint64_t>(invocations, ~0u));
++
++      invocations *= uint64_t(draw.args.instanceCount) * info.instances;
++
++      if (!invocations)
++        return;
++
++      xfb.invocations = uint32_t(std::min<uint64_t>(invocations, 1u << 28u));
++      xfb.maxInvocations = xfb.invocations;
++    } else if (!xfb.isFixed) {
++      xfb.maxInvocations = 1u << 20u;
++
++      if (draw.source == DxvkGsEmulationSourceType::Counter) {
++        VkDeviceSize vertices = m_state.vi.vertexBuffers[0u].length() / std::max(draw.counterDivisor, 1u);
++        xfb.maxInvocations = uint32_t(std::min<VkDeviceSize>(vertices * info.instances + 1u, 1u << 28u));
++      }
++    } else {
++      xfb.maxInvocations = 1u << 28u;
++    }
++
++    auto dataSlice = m_gsEmulationData.alloc(dataSize);
++    auto xfbSlice = m_gsEmulationData.alloc(sizeof(xfb));
++
++    args.drawData = this->uploadGsEmulationData(data, dataSize, dataSlice);
++    args.xfbData = xfbSlice.getSliceInfo().gpuAddress;
++
++    if (!xfb.isFixed) {
++      uint32_t groups = (xfb.maxInvocations + DxvkGsEmulationGroupSize - 1u) / DxvkGsEmulationGroupSize;
++
++      xfb.prefixOffset = groups * DxvkGsEmulationGroupSize * xfb.streamCount;
++      xfb.sumOffset = xfb.prefixOffset * 2u;
++      xfb.countAddress = allocateScratchMemory(sizeof(uint32_t),
++        VkDeviceSize(xfb.sumOffset + groups * xfb.streamCount) * sizeof(uint32_t)).gpuAddress;
++    } else {
++      // The shader may still read the first dword
++      xfb.countAddress = args.xfbData;
++    }
++
++    std::memcpy(xfbSlice.mapPtr(0u), &xfb, sizeof(xfb));
++    m_cmd->track(xfbSlice.buffer(), DxvkAccess::Write);
++
++    // Run compute passes. This replaces the current compute shader for a moment.
++    if (!isDirect)
++      this->prepareGsEmulationDraw(draw, args);
++
++    Rc<DxvkShader> oldShader = m_state.cp.shaders.cs;
++
++    DxvkGsEmulationPushData push = { };
++    push.drawData = args.drawData;
++    push.xfbData = args.xfbData;
++
++    uint32_t groups = (xfb.invocations + DxvkGsEmulationGroupSize - 1u) / DxvkGsEmulationGroupSize;
++    const DxvkBufferSlice* indirect = isDirect ? nullptr : &xfbSlice;
++
++    bool status = true;
++
++    if (!xfb.isFixed) {
++      status = this->dispatchGsEmulationShader(emulation->shader, push, groups, indirect);
++
++      if (status) {
++        args.pass = DxvkGsEmulationPass::Scan;
++        this->dispatchGsEmulationHelper(args, groups, indirect);
++      }
++    }
++
++    if (status) {
++      args.pass = DxvkGsEmulationPass::Commit;
++      this->dispatchGsEmulationHelper(args, 1u, nullptr);
++
++      push.writeVertices = 1u;
++      this->dispatchGsEmulationShader(emulation->shader, push, groups, indirect);
++    }
++
++    m_state.cp.shaders.cs = std::move(oldShader);
++    this->invalidateState();
++    this->endCurrentPass(false);
++
++    // Submit queries and track buffer writes
++    for (uint32_t i = 0u; i < info.streamCount; i++) {
++      if (queries[i].length()) {
++        m_queryManager.addShaderData(m_cmd, VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT,
++          info.streams[i], std::move(queries[i]));
++      }
++    }
++
++    for (uint32_t i = 0u; i < MaxNumXfbBuffers; i++) {
++      if (!xfb.buffers[i].size)
++        continue;
++
++      for (const auto* slice : { &m_state.xfb.buffers[i], &m_state.xfb.counters[i] }) {
++        accessBuffer(DxvkCmdBuffer::ExecBuffer, *slice,
++          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
++          DxvkAccessOp::None);
++
++        m_cmd->track(slice->buffer(), DxvkAccess::Write);
++      }
++    }
++  }
++
++
++  bool DxvkContext::dispatchGsEmulationShader(
++    const Rc<DxvkShader>&           shader,
++    const DxvkGsEmulationPushData&  push,
++          uint32_t                  groupCount,
++    const DxvkBufferSlice*          indirect) {
++    this->bindShader<VK_SHADER_STAGE_COMPUTE_BIT>(Rc<DxvkShader>(shader));
++    this->pushData(VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), &push);
++
++    if (!this->commitComputeState<false>())
++      return false;
++
++    this->dispatchGsEmulationGroups(groupCount, indirect);
++    return true;
++  }
++
++
++  void DxvkContext::dispatchGsEmulationHelper(
++    const DxvkGsEmulationArgs&      args,
++          uint32_t                  groupCount,
++    const DxvkBufferSlice*          indirect) {
++    auto& meta = m_common->metaGsEmulation();
++
++    this->invalidateState();
++
++    m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
++      VK_PIPELINE_BIND_POINT_COMPUTE, meta.getPipeline());
++
++    m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer,
++      meta.getLayout(), 0u, nullptr, sizeof(args), &args);
++
++    this->dispatchGsEmulationGroups(groupCount, indirect);
++  }
++
++
++  void DxvkContext::dispatchGsEmulationGroups(
++          uint32_t                  groupCount,
++    const DxvkBufferSlice*          indirect) {
++    if (indirect) {
++      auto argInfo = indirect->getSliceInfo(offsetof(DxvkGsEmulationXfbData, dispatchArgs), sizeof(VkDispatchIndirectCommand));
++      m_cmd->cmdDispatchIndirect(DxvkCmdBuffer::ExecBuffer, argInfo.buffer, argInfo.offset);
++    } else {
++      m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, groupCount, 1u, 1u);
++    }
++
++    m_cmd->addStatCtr(DxvkStatCounter::CmdDispatchCalls, 1u);
++
++    // Each pass reads what the previous one has written
++    VkMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
++    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++    barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
++    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
++                         | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
++                         | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
++    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT
++                          | VK_ACCESS_2_SHADER_WRITE_BIT
++                          | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
++
++    VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
++    depInfo.memoryBarrierCount = 1u;
++    depInfo.pMemoryBarriers = &barrier;
++
++    m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
++  }
++
++
++  void DxvkContext::prepareGsEmulationDraw(
++    const DxvkGsEmulationDraw&      draw,
++          DxvkGsEmulationArgs       args) {
++    // The parameters may have been written just before
++    if (checkBufferBarrier<VK_PIPELINE_BIND_POINT_COMPUTE>(draw.buffer, VK_ACCESS_SHADER_READ_BIT, DxvkAccessOp::None))
++      this->flushBarriers();
++
++    args.source = draw.buffer.getSliceInfo().gpuAddress;
++    args.sourceType = draw.source;
++    args.pass = DxvkGsEmulationPass::Prepare;
++    args.counterDivisor = draw.counterDivisor;
++    args.counterBias = draw.counterBias;
++
++    this->dispatchGsEmulationHelper(args, 1u, nullptr);
++
++    accessBuffer(DxvkCmdBuffer::ExecBuffer, draw.buffer,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++      VK_ACCESS_2_SHADER_READ_BIT, DxvkAccessOp::None);
++
++    m_cmd->track(draw.buffer.buffer(), DxvkAccess::Read);
++  }
++
++
++  void DxvkContext::setGsEmulationDraw(
++    const DxvkGsEmulationDraw&      draw,
++          DxvkGsEmulationData&      data) {
++    data.firstIndex = draw.args.firstIndex;
++    data.vertexOffset = draw.args.vertexOffset;
++    data.firstInstance = draw.args.firstInstance;
++    data.primitiveCount = computePrimitiveCount(
++      m_state.gp.state.ia.primitiveTopology(), draw.args.indexCount);
++  }
++
++
++  template<bool Indexed>
++  size_t DxvkContext::setupGsEmulationData(
++    const DxvkGsEmulationInfo&      info,
++          DxvkGsEmulationData&      data,
++          bool                      isCompute) {
++    const auto& state = m_state.gp.state;
++
++    // The input topology must match what the geometry shader expects
++    uint32_t inputVertices = getInputVertexCount(state.ia.primitiveTopology(), data.isStrip);
++
++    if (info.isPassthrough ? !inputVertices || inputVertices > 3u : inputVertices != info.inputVertices)
++      return 0u;
++
++    data.primitiveRestart = data.isStrip && state.ia.primitiveRestart();
++
++    if constexpr (Indexed) {
++      bool isShort = m_state.vi.indexType == VK_INDEX_TYPE_UINT16;
++      data.indexType = isShort ? 1u : 2u;
++
++      if (m_state.vi.indexBuffer.length()) {
++        auto slice = m_state.vi.indexBuffer.getSliceInfo();
++
++        data.indexAddress = slice.gpuAddress & ~VkDeviceAddress(3u);
++        data.indexBias = isShort ? uint32_t(slice.gpuAddress & 2u) >> 1u : 0u;
++        data.indexLimit = uint32_t(slice.size / (isShort ? 2u : 4u));
++
++        accessGsEmulationBuffer(m_state.vi.indexBuffer, VK_ACCESS_INDEX_READ_BIT, isCompute);
+       }
+     }
++
++    uint32_t attributeCount = 0u;
++    uint32_t trackedBindings = 0u;
++
++    for (uint32_t i = 0u; i < state.il.attributeCount(); i++) {
++      const auto& attribute = state.ilAttributes[i];
++
++      if (!(info.attributeMask & (1u << attribute.location())))
++        continue;
++
++      auto& e = data.attributes[attribute.location()];
++      attributeCount = std::max(attributeCount, attribute.location() + 1u);
++
++      uint32_t elementSize = describeGsEmulationFormat(attribute.format(), e);
++
++      if (unlikely(!elementSize)) {
++        Logger::warn(str::format("Geometry shader emulation: Unsupported vertex format ", attribute.format()));
++        continue;
++      }
++
++      const auto& buffer = m_state.vi.vertexBuffers[attribute.binding()];
++
++      if (buffer.length() < attribute.offset() + elementSize)
++        continue;
++
++      auto slice = buffer.getSliceInfo();
++
++      auto address = slice.gpuAddress + attribute.offset();
++      auto stride = m_state.vi.vertexStrides[attribute.binding()];
++
++      e.address = address & ~VkDeviceAddress(3u);
++      e.bitOffsets += uint32_t(address & 3u) * 0x08080808u;
++      e.stride = stride;
++      e.elementCount = stride
++        ? uint32_t((slice.size - attribute.offset() - elementSize) / stride + 1u)
++        : ~0u;
++
++      for (uint32_t j = 0u; j < state.il.bindingCount(); j++) {
++        const auto& binding = state.ilBindings[j];
++
++        if (binding.binding() == attribute.binding() && binding.inputRate() == VK_VERTEX_INPUT_RATE_INSTANCE)
++          e.rate = DxvkGsEmulationAttribute::InstanceRate | binding.divisor();
++      }
++
++      if (!(trackedBindings & (1u << attribute.binding()))) {
++        trackedBindings |= 1u << attribute.binding();
++        accessGsEmulationBuffer(buffer, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, isCompute);
++      }
++    }
++
++    // The shader reads all attributes that it uses, even if there is no data
++    attributeCount = std::max(attributeCount, 32u - bit::lzcnt(info.attributeMask));
++    return offsetof(DxvkGsEmulationData, attributes) + attributeCount * sizeof(DxvkGsEmulationAttribute);
+   }
+ 
+ 
++  void DxvkContext::accessGsEmulationBuffer(
++    const DxvkBufferSlice&          slice,
++          VkAccessFlags             access,
++          bool                      isCompute) {
++    m_cmd->track(slice.buffer(), DxvkAccess::Read);
++
++    if (isCompute) {
++      accessBuffer(DxvkCmdBuffer::ExecBuffer, slice,
++        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++        VK_ACCESS_2_SHADER_READ_BIT, DxvkAccessOp::None);
++      return;
++    }
++
++    if (m_flags.test(DxvkContextFlag::GpRenderPassUnsynchronized) || slice.buffer()->hasGfxStores()) {
++      accessBuffer(DxvkCmdBuffer::ExecBuffer, slice,
++        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, access, DxvkAccessOp::None);
++    }
++
++    m_renderPassBarrierSrc.stages |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
++    m_renderPassBarrierSrc.access |= access;
++  }
++
++
++  VkDeviceAddress DxvkContext::uploadGsEmulationData(
++    const DxvkGsEmulationData&      data,
++          size_t                    dataSize,
++    const DxvkBufferSlice&          slice) {
++    auto address = slice.getSliceInfo().gpuAddress;
++
++    auto dst = reinterpret_cast<DxvkGsEmulationData*>(slice.mapPtr(0u));
++    std::memcpy(dst, &data, dataSize);
++
++    // Anything that is not bound must still point to readable memory
++    if (!data.indexAddress)
++      dst->indexAddress = address;
++
++    for (uint32_t i = 0u; offsetof(DxvkGsEmulationData, attributes) + i * sizeof(DxvkGsEmulationAttribute) < dataSize; i++) {
++      if (!data.attributes[i].address)
++        dst->attributes[i].address = address;
++    }
++
++    m_cmd->track(slice.buffer(), DxvkAccess::Write);
++    return address;
++  }
++
++
++  uint32_t DxvkContext::getInputVertexCount(
++          VkPrimitiveTopology       topology,
++          uint32_t&                 isStrip) {
++    isStrip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP
++           || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
++           || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY
++           || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
++
++    switch (topology) {
++      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
++        return 1u;
++      case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
++      case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
++        return 2u;
++      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
++      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
++        return 3u;
++      case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
++      case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
++        return 4u;
++      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
++      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
++        return 6u;
++      default:
++        return 0u;
++    }
++  }
++
++
++  uint32_t DxvkContext::computePrimitiveCount(
++          VkPrimitiveTopology       topology,
++          uint32_t                  vertexCount) {
++    switch (topology) {
++      case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
++        return vertexCount;
++      case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
++        return vertexCount / 2u;
++      case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
++        return std::max(vertexCount, 1u) - 1u;
++      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
++        return vertexCount / 3u;
++      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
++        return std::max(vertexCount, 2u) - 2u;
++      case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
++        return vertexCount / 4u;
++      case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
++        return std::max(vertexCount, 3u) - 3u;
++      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
++        return vertexCount / 6u;
++      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
++        return (std::max(vertexCount, 4u) - 4u) / 2u;
++      default:
++        return 0u;
++    }
++  }
++
++
+   template<bool Indexed>
+   void DxvkContext::drawIndirectGeneric(
+           VkDeviceSize              offset,
+@@ -1790,7 +2412,20 @@
+ 
+     if (unlikely(!count))
+       return;
++
++    if (unlikely(useGsEmulation())) {
++      small_vector<DxvkGsEmulationDraw, 4u> emulatedDraws;
++
++      for (uint32_t i = 0u; i < count; i++) {
++        auto& draw = emulatedDraws.emplace_back();
++        draw.source = Indexed ? DxvkGsEmulationSourceType::DrawIndexed : DxvkGsEmulationSourceType::Draw;
++        draw.buffer = m_state.id.argBuffer.subSlice(offset + i * stride, ElementSize);
++      }
+ 
++      if (this->drawGsEmulation<Indexed>(count, emulatedDraws.data()))
++        return;
++    }
++
+     if (this->commitGraphicsState<Indexed, true>()) {
+       if (likely(count == 1u || !unroll || !needsDrawBarriers())) {
+         if (Indexed) {
+@@ -1858,7 +2493,12 @@
+     std::tie(maxCount, argSize) = computeDrawCount(maxCount, argInfo.size, offset, stride, ElementSize);
+ 
+     if (unlikely(!maxCount || countOffset + sizeof(uint32_t) > cntInfo.size))
++      return;
++
++    if (unlikely(useGsEmulation())) {
++      Logger::warn("Geometry shader emulation: Indirect draw count not supported");
+       return;
++    }
+ 
+     if (this->commitGraphicsState<Indexed, true>()) {
+       if (Indexed) {
+@@ -3214,6 +3854,7 @@
+     depInfo.pMemoryBarriers = &barrier;
+ 
+     m_cmd->cmdSetEvent(gpuEvent->handle(), &depInfo);
++    m_cmd->trackGpuEvent(gpuEvent);
+     m_cmd->track(std::move(gpuEvent));
+   }
+   
+@@ -6846,7 +7487,34 @@
+     if (unlikely(m_state.cp.pipeline != nullptr))
+       this->unbindComputePipeline();
+ 
+-    auto newPipeline = lookupGraphicsPipeline(m_state.gp.shaders);
++    m_state.gp.gsEmulation = nullptr;
++
++    if (unlikely(m_state.gp.shaders.gs && !m_device->features().core.features.geometryShader)) {
++      // The device has no geometry shaders. Look up a vertex
++      // shader that also does the work of the geometry shader.
++      if (m_state.gp.shaders.vs && !m_state.gp.shaders.tcs && !m_state.gp.shaders.tes) {
++        m_state.gp.gsEmulation = m_common->pipelineManager().createGsEmulationShader(
++          m_state.gp.shaders.vs, m_state.gp.shaders.gs, DxvkGsEmulationMode::Rasterize);
++      }
++    }
++
++    DxvkGraphicsPipeline* newPipeline = nullptr;
++
++    if (unlikely(m_state.gp.gsEmulation)) {
++      DxvkGraphicsPipelineShaders shaders = m_state.gp.shaders;
++      shaders.gs = nullptr;
++
++      // If the geometry shader does nothing, just draw without it
++      if (m_state.gp.gsEmulation->info.isPassthrough)
++        m_state.gp.gsEmulation = nullptr;
++      else
++        shaders.vs = m_state.gp.gsEmulation->shader;
++
++      newPipeline = lookupGraphicsPipeline(shaders);
++    } else {
++      newPipeline = lookupGraphicsPipeline(m_state.gp.shaders);
++    }
++
+     m_state.gp.pipeline = newPipeline;
+ 
+     if (unlikely(!newPipeline)) {
+@@ -6896,8 +7564,22 @@
+                 DxvkContextFlag::GpIndependentSets);
+ 
+     // Retrieve and bind actual Vulkan pipeline handle
+-    auto pipelineInfo = m_state.gp.pipeline->getPipelineHandle(m_state.gp.state);
++    DxvkGraphicsPipelineHandle pipelineInfo;
+ 
++    if (unlikely(m_state.gp.gsEmulation)) {
++      // The shader reads vertex data on its own, and its output topology
++      // only depends on the geometry shader.
++      DxvkGraphicsPipelineStateInfo state = m_state.gp.state;
++      state.ia = DxvkIaInfo(m_state.gp.gsEmulation->info.outputTopology, false, 0u);
++      state.il = DxvkIlInfo(0u, 0u);
++      std::memset(state.ilAttributes, 0, sizeof(state.ilAttributes));
++      std::memset(state.ilBindings, 0, sizeof(state.ilBindings));
++
++      pipelineInfo = m_state.gp.pipeline->getPipelineHandle(state);
++    } else {
++      pipelineInfo = m_state.gp.pipeline->getPipelineHandle(m_state.gp.state);
++    }
++
+     if (unlikely(!pipelineInfo.handle))
+       return false;
+ 
+@@ -8006,6 +8688,10 @@
+ 
+ 
+   void DxvkContext::updateTransformFeedbackState() {
++    // The entry points are null where the driver has no transform feedback
++    if (unlikely(!m_device->features().extTransformFeedback.transformFeedback))
++      return;
++
+     if (m_flags.test(DxvkContextFlag::GpDirtyXfbBuffers)) {
+       m_flags.clr(DxvkContextFlag::GpDirtyXfbBuffers);
+ 
+@@ -8466,12 +9152,16 @@
+         this->beginBarrierControlDebugRegion<VK_PIPELINE_BIND_POINT_GRAPHICS>();
+     }
+ 
+-    if (m_flags.test(DxvkContextFlag::GpDirtyIndexBuffer) && Indexed)
+-      this->updateIndexBufferBinding();
+-    
+-    if (m_flags.test(DxvkContextFlag::GpDirtyVertexBuffers))
+-      this->updateVertexBufferBindings();
+-    
++    if (likely(!m_state.gp.gsEmulation)) {
++      if (m_flags.test(DxvkContextFlag::GpDirtyIndexBuffer) && Indexed)
++        this->updateIndexBufferBinding();
++
++      if (m_flags.test(DxvkContextFlag::GpDirtyVertexBuffers))
++        this->updateVertexBufferBindings();
++    } else {
++      m_descriptorState.forwardGeometryToVertexStage();
++    }
++
+     if (m_flags.test(DxvkContextFlag::GpDirtySpecConstants))
+       this->updateSpecConstants<VK_PIPELINE_BIND_POINT_GRAPHICS>();
+ 
+--- a/src/dxvk/src/dxvk/dxvk_context.h
++++ b/src/dxvk/src/dxvk/dxvk_context.h
+@@ -10,6 +10,7 @@
+ #include "dxvk_latency.h"
+ #include "dxvk_objects.h"
+ #include "dxvk_queue.h"
++#include "dxvk_staging.h"
+ #include "dxvk_util.h"
+ 
+ namespace dxvk {
+@@ -1407,6 +1408,8 @@
+ 
+     DxvkImplicitResolveTracker  m_implicitResolves;
+ 
++    DxvkStagingBuffer       m_gsEmulationData;
++
+     void blitImageFb(
+             Rc<DxvkImageView>     dstView,
+       const VkOffset3D*           dstOffsets,
+@@ -1552,7 +1555,65 @@
+             uint32_t              count,
+       const T*                    draws);
+ 
++    bool useGsEmulation() const;
++
+     template<bool Indexed>
++    bool drawGsEmulation(
++            uint32_t              count,
++      const DxvkGsEmulationDraw*  draws);
++
++    template<bool Indexed>
++    void emulateStreamOutput(
++      const DxvkGsEmulationDraw&  draw);
++
++    bool dispatchGsEmulationShader(
++      const Rc<DxvkShader>&       shader,
++      const DxvkGsEmulationPushData& push,
++            uint32_t              groupCount,
++      const DxvkBufferSlice*      indirect);
++
++    void dispatchGsEmulationHelper(
++      const DxvkGsEmulationArgs&  args,
++            uint32_t              groupCount,
++      const DxvkBufferSlice*      indirect);
++
++    void dispatchGsEmulationGroups(
++            uint32_t              groupCount,
++      const DxvkBufferSlice*      indirect);
++
++    void prepareGsEmulationDraw(
++      const DxvkGsEmulationDraw&  draw,
++            DxvkGsEmulationArgs   args);
++
++    void setGsEmulationDraw(
++      const DxvkGsEmulationDraw&  draw,
++            DxvkGsEmulationData&  data);
++
++    template<bool Indexed>
++    size_t setupGsEmulationData(
++      const DxvkGsEmulationInfo&  info,
++            DxvkGsEmulationData&  data,
++            bool                  isCompute);
++
++    void accessGsEmulationBuffer(
++      const DxvkBufferSlice&      slice,
++            VkAccessFlags         access,
++            bool                  isCompute);
++
++    VkDeviceAddress uploadGsEmulationData(
++      const DxvkGsEmulationData&  data,
++            size_t                dataSize,
++      const DxvkBufferSlice&      slice);
++
++    static uint32_t getInputVertexCount(
++            VkPrimitiveTopology   topology,
++            uint32_t&             isStrip);
++
++    static uint32_t computePrimitiveCount(
++            VkPrimitiveTopology   topology,
++            uint32_t              vertexCount);
++
++    template<bool Indexed>
+     void drawIndirectGeneric(
+             VkDeviceSize          offset,
+             uint32_t              count,
+--- a/src/dxvk/src/dxvk/dxvk_context_state.h
++++ b/src/dxvk/src/dxvk/dxvk_context_state.h
+@@ -8,6 +8,7 @@
+ #include "dxvk_constant_state.h"
+ #include "dxvk_framebuffer.h"
+ #include "dxvk_graphics.h"
++#include "dxvk_gs_emulation.h"
+ #include "dxvk_image.h"
+ #include "dxvk_limits.h"
+ #include "dxvk_pipelayout.h"
+@@ -191,6 +192,7 @@
+     DxvkGraphicsPipelineStateInfo state;
+     DxvkGraphicsPipelineFlags     flags;
+     DxvkGraphicsPipeline*         pipeline = nullptr;
++    const DxvkGsEmulationShader*  gsEmulation = nullptr;
+     DxvkSpecConstantState         constants;
+   };
+   
+--- a/src/dxvk/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/src/dxvk/dxvk_cs.cpp
+@@ -14,6 +14,28 @@
+   
+   void DxvkCsChunk::init(DxvkCsChunkFlags flags) {
+     m_flags = flags;
++  }
++
++
++  // If a command fails, for example because an image view cannot be created,
++  // only that command must be lost. Without the thread, everything that waits
++  // for it would stand still, and with it the entire virtual machine.
++  static void execCommand(DxvkCsCmd* cmd, DxvkContext* ctx) {
++    static std::atomic<uint32_t> s_errorCount = { 0u };
++
++    std::string message;
++
++    try {
++      cmd->exec(ctx);
++      return;
++    } catch (const DxvkError& e) {
++      message = e.message();
++    } catch (const std::exception& e) {
++      message = e.what();
++    }
++
++    if (s_errorCount++ < 100u)
++      Logger::err(str::format("Command failed: ", message));
+   }
+ 
+ 
+@@ -25,7 +47,7 @@
+       
+       while (cmd != nullptr) {
+         auto next = cmd->next();
+-        cmd->exec(ctx);
++        execCommand(cmd, ctx);
+         cmd->~DxvkCsCmd();
+         cmd = next;
+       }
+@@ -34,7 +56,7 @@
+       m_next = &m_head;
+     } else {
+       while (cmd != nullptr) {
+-        cmd->exec(ctx);
++        execCommand(cmd, ctx);
+         cmd = cmd->next();
+       }
+     }
+--- a/src/dxvk/src/dxvk/dxvk_gpu_query.cpp
++++ b/src/dxvk/src/dxvk/dxvk_gpu_query.cpp
+@@ -103,6 +103,9 @@
+     else if (result != VK_SUCCESS)
+       return DxvkGpuQueryStatus::Failed;
+ 
++    if (auto shaderData = query->getShaderData())
++      std::memcpy(&tmpData.xfbStream, shaderData, sizeof(tmpData.xfbStream));
++
+     // Add numbers to the destination structure
+     switch (m_type) {
+       case VK_QUERY_TYPE_OCCLUSION:
+@@ -195,14 +198,19 @@
+   Rc<DxvkGpuQuery> DxvkGpuQueryAllocator::allocQuery() {
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+ 
+-    if (!m_free)
++    if (!m_free && !m_unsupported)
+       createQueryPool();
+ 
++    if (!m_free)
++      return nullptr;
++
+     return std::exchange(m_free, m_free->m_next);
+   }
+ 
+ 
+   void DxvkGpuQueryAllocator::freeQuery(DxvkGpuQuery* query) {
++    query->m_shaderData = DxvkBufferSlice();
++
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+     query->m_next = std::exchange(m_free, query);
+   }
+@@ -234,6 +242,7 @@
+ 
+     if (vk->vkCreateQueryPool(vk->device(), &info, nullptr, &queryPool)) {
+       Logger::err(str::format("DXVK: Failed to create query pool (", m_queryType, "; ", m_queryPoolSize, ")"));
++      m_unsupported = true;
+       return;
+     }
+ 
+@@ -343,7 +352,34 @@
+     query->begin();
+     query->addGpuQuery(q);
+     query->end();
++
++    std::pair<VkQueryPool, uint32_t> handle = q->getQuery();
++
++    cmd->resetQuery(handle.first, handle.second);
++
++    cmd->cmdWriteTimestamp(DxvkCmdBuffer::ExecBuffer,
++      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++      handle.first, handle.second);
++
++    cmd->track(std::move(q));
++  }
++
+ 
++  void DxvkGpuQueryManager::addShaderData(
++    const Rc<DxvkCommandList>&  cmd,
++          VkQueryType           type,
++          uint32_t              index,
++          DxvkBufferSlice       data) {
++    Rc<DxvkGpuQuery> q = m_pool->allocQuery(VK_QUERY_TYPE_TIMESTAMP);
++
++    if (!q)
++      return;
++
++    q->setShaderData(std::move(data));
++
++    for (const auto& query : m_activeQueries[getQueryTypeIndex(type, index)].queries)
++      query->addGpuQuery(q);
++
+     std::pair<VkQueryPool, uint32_t> handle = q->getQuery();
+ 
+     cmd->resetQuery(handle.first, handle.second);
+@@ -406,6 +442,12 @@
+     // a new GPU query and assign it to all virtual queries.
+     if ((m_activeTypes & getQueryTypeBit(type)) && !array.queries.empty()) {
+       array.gpuQuery = m_pool->allocQuery(type);
++
++      // Metal has no pipeline statistics and no transform feedback.
++      // Such a query ends at once, with zeros as its result.
++      if (!array.gpuQuery)
++        return;
++
+       auto handle = array.gpuQuery->getQuery();
+ 
+       // If any active occlusion query has the precise flag set, we need
+--- a/src/dxvk/src/dxvk/dxvk_gpu_query.h
++++ b/src/dxvk/src/dxvk/dxvk_gpu_query.h
+@@ -7,6 +7,7 @@
+ 
+ #include "../util/util_small_vector.h"
+ 
++#include "dxvk_buffer.h"
+ #include "dxvk_include.h"
+ 
+ namespace dxvk {
+@@ -133,6 +134,26 @@
+       return std::make_pair(m_pool, m_index);
+     }
+ 
++    /**
++     * \brief Sets memory that a shader writes the result to
++     *
++     * Used where the device does not support a query type. The
++     * actual query is a timestamp query in that case, and only
++     * used to find out when the result is available.
++     * \param [in] data Mapped buffer slice
++     */
++    void setShaderData(DxvkBufferSlice data) {
++      m_shaderData = std::move(data);
++    }
++
++    /**
++     * \brief Queries result written by a shader
++     * \returns Pointer to the result, or \c nullptr
++     */
++    const void* getShaderData() const {
++      return m_shaderData.length() ? m_shaderData.mapPtr(0u) : nullptr;
++    }
++
+   private:
+ 
+     DxvkGpuQueryAllocator*  m_allocator = nullptr;
+@@ -141,6 +162,8 @@
+     VkQueryPool             m_pool      = VK_NULL_HANDLE;
+     uint32_t                m_index     = 0u;
+ 
++    DxvkBufferSlice         m_shaderData = { };
++
+     std::atomic<uint32_t>   m_refCount  = { 0u };
+ 
+     void free();
+@@ -317,6 +340,7 @@
+     std::list<Pool>   m_pools;
+ 
+     DxvkGpuQuery*     m_free = nullptr;
++    bool                                m_unsupported = false;
+ 
+     void createQueryPool();
+ 
+@@ -405,6 +429,33 @@
+       const Rc<DxvkQuery>&        query);
+ 
+     /**
++     * \brief Checks whether any query of a given type is enabled
++     *
++     * \param [in] type Query type
++     * \param [in] index Query index
++     */
++    bool hasQueries(
++            VkQueryType           type,
++            uint32_t              index) const {
++      return !m_activeQueries[getQueryTypeIndex(type, index)].queries.empty();
++    }
++
++    /**
++     * \brief Adds a result that a shader has written
++     *
++     * Must be called after all commands that write the data.
++     * \param [in] cmd Command list
++     * \param [in] type Query type
++     * \param [in] index Query index
++     * \param [in] data Mapped buffer slice
++     */
++    void addShaderData(
++      const Rc<DxvkCommandList>&  cmd,
++            VkQueryType           type,
++            uint32_t              index,
++            DxvkBufferSlice       data);
++
++    /**
+      * \brief Begins queries of a given type
+      * 
+      * Makes a query type \e active. Begins
+--- a/src/dxvk/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/src/dxvk/dxvk_graphics.cpp
+@@ -1506,6 +1506,9 @@
+     if (m_shaders.fs)
+       stageInfo.addStage(VK_SHADER_STAGE_FRAGMENT_BIT, getShaderCode(*m_shaders.fs, key.shState.fsInfo), &key.scState.scInfo);
+ 
++    if (!stageInfo.isValid())
++      return std::make_pair(VK_ERROR_UNKNOWN, VkPipeline(VK_NULL_HANDLE));
++
+     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
+ 
+     if (!m_flags.test(DxvkGraphicsPipelineFlag::HasRasterizerDiscard)) {
+--- /dev/null
++++ b/src/dxvk/src/dxvk/dxvk_gs_emulation.h
+@@ -0,0 +1,359 @@
++#pragma once
++
++#include <array>
++
++#include "dxvk_buffer.h"
++#include "dxvk_limits.h"
++#include "dxvk_shader.h"
++
++namespace dxvk {
++
++  class DxvkDevice;
++
++  /**
++   * \file
++   * \brief Geometry shaders and stream output for devices that have neither
++   *
++   * Metal has no geometry shaders. Where the device lacks them, the vertex
++   * and the geometry shader are merged into one vertex shader, which reads
++   * index and vertex buffers itself, runs the vertex shader for each vertex
++   * of its input primitive, then the entire geometry shader, and exports one
++   * corner of one of the primitives that the geometry shader emits.
++   *
++   * Stream output uses the same code in a compute shader that writes all
++   * primitives to the buffers. Geometry shaders may emit any number of
++   * primitives, and their order must be kept, so this takes up to four steps:
++   *  1. The merged shader counts the primitives of each invocation.
++   *  2. A helper pass sums these numbers up within each workgroup.
++   *  3. A helper pass adds up the workgroups, reads the buffer counters,
++   *     checks how much fits, and updates the counters and queries.
++   *  4. The merged shader runs again and writes the vertices.
++   * The first two are skipped if the number of primitives is always the same.
++   *
++   * If the GPU provides the draw parameters, a helper pass reads these first.
++   */
++
++  /// Workgroup size of all compute shaders used for stream output
++  constexpr uint32_t DxvkGsEmulationGroupSize = 64u;
++
++  /// Location used to pass SV_PrimitiveID to the pixel shader, since vertex
++  /// shaders cannot export the built-in. D3D shaders only use up to 32.
++  constexpr uint32_t DxvkGsEmulationPrimitiveIdLocation = 32u;
++
++
++  /**
++   * \brief Merged shader types
++   */
++  enum class DxvkGsEmulationMode : uint32_t {
++    Rasterize     = 0u,
++    StreamOutput  = 1u,
++  };
++
++
++  /**
++   * \brief Geometry shader emulation parameters
++   */
++  struct DxvkGsEmulationInfo {
++    /// Vertices per input primitive
++    uint32_t inputVertices = 0u;
++    /// Geometry shader instance count
++    uint32_t instances = 1u;
++    /// Maximum number of output primitives per instance
++    uint32_t maxPrimitives = 0u;
++    /// Vertices per output primitive
++    uint32_t outputVertices = 0u;
++    /// Output primitive topology
++    VkPrimitiveTopology outputTopology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
++    /// Mask of vertex attribute locations read by the vertex shader
++    uint32_t attributeMask = 0u;
++    /// Whether the geometry shader only passes on what the vertex shader
++    /// writes. Used for stream output without a geometry shader.
++    bool isPassthrough = false;
++
++    /// Number of geometry shader streams written to buffers
++    uint32_t streamCount = 0u;
++    /// Geometry shader streams that are written to buffers
++    std::array<uint32_t, MaxNumXfbStreams> streams = { };
++    /// Index of the stream for each buffer
++    std::array<uint32_t, MaxNumXfbBuffers> bufferStreams = { };
++    /// Vertex strides. Zero if nothing is written to the buffer.
++    std::array<uint32_t, MaxNumXfbBuffers> bufferStrides = { };
++    /// Whether all invocations emit the same number of primitives
++    bool hasFixedPrimitives = false;
++    /// Number of primitives emitted per invocation and stream in that case
++    std::array<uint32_t, MaxNumXfbStreams> fixedPrimitives = { };
++
++    /// Number of shader invocations per input primitive
++    uint32_t invocationsPerPrimitive() const {
++      return instances * maxPrimitives * outputVertices;
++    }
++  };
++
++
++  /**
++   * \brief Vertex attribute info for geometry shader emulation
++   *
++   * Part of the per-draw data block that the merged shader reads.
++   */
++  struct DxvkGsEmulationAttribute {
++    /// Address of the first element, aligned to four bytes
++    VkDeviceAddress address = 0u;
++    /// Number of elements that can be read
++    uint32_t elementCount = 0u;
++    /// Byte stride between elements
++    uint32_t stride = 0u;
++    /// 0 for per-vertex data, otherwise the divisor with InstanceRate set
++    uint32_t rate = 0u;
++    /// Component encoding, see DxvkGsEmulationFormat
++    uint32_t format = 0u;
++    /// Bit offset of each component, one byte each
++    uint32_t bitOffsets = 0u;
++    /// Bit size of each component, one byte each. 0 if missing.
++    uint32_t bitCounts = 0u;
++
++    static constexpr uint32_t InstanceRate = 1u << 31;
++  };
++
++  static_assert(sizeof(DxvkGsEmulationAttribute) == 32u);
++
++
++  /**
++   * \brief Per-draw data for geometry shader emulation
++   *
++   * The helper shader knows this layout as well.
++   */
++  struct DxvkGsEmulationData {
++    /// Index buffer address, aligned to four bytes. Must be readable.
++    VkDeviceAddress indexAddress = 0u;
++    /// Number of indices that can be read
++    uint32_t indexLimit = 0u;
++    /// 0: Draw is not indexed, 1: 16-bit indices, 2: 32-bit indices
++    uint32_t indexType = 0u;
++    /// First index or first vertex
++    uint32_t firstIndex = 0u;
++    /// Index bias
++    int32_t vertexOffset = 0;
++    /// First instance
++    uint32_t firstInstance = 0u;
++    /// Whether the input topology is a strip
++    uint32_t isStrip = 0u;
++    /// Number of primitives per instance
++    uint32_t primitiveCount = 0u;
++    /// Whether the highest index starts a new strip
++    uint32_t primitiveRestart = 0u;
++    /// Indices to skip to compensate the alignment of the index buffer
++    uint32_t indexBias = 0u;
++    /// Unused
++    uint32_t reserved = 0u;
++    /// Draw parameters if these are computed by the GPU
++    VkDrawIndirectCommand drawArgs = { };
++
++    std::array<DxvkGsEmulationAttribute, MaxNumVertexAttributes> attributes = { };
++  };
++
++  static_assert(offsetof(DxvkGsEmulationData, attributes) == 64u);
++
++
++  /**
++   * \brief Stream output buffer
++   */
++  struct DxvkGsEmulationXfbBuffer {
++    /// Address of the buffer, or zero if none is bound
++    VkDeviceAddress address = 0u;
++    /// Address of the counter that stores the current byte offset
++    VkDeviceAddress counterAddress = 0u;
++    /// Buffer size, in bytes
++    uint32_t size = 0u;
++    /// Vertex stride, in bytes
++    uint32_t stride = 0u;
++    /// Index of the stream that goes to this buffer
++    uint32_t stream = 0u;
++    /// Byte offset of the first vertex of the draw, set by the GPU
++    uint32_t offset = 0u;
++  };
++
++  static_assert(sizeof(DxvkGsEmulationXfbBuffer) == 32u);
++
++
++  /**
++   * \brief Per-draw data for stream output emulation
++   *
++   * The helper shader knows this layout as well.
++   */
++  struct DxvkGsEmulationXfbData {
++    /// Address of a scratch buffer with primitive counts
++    VkDeviceAddress countAddress = 0u;
++    /// Index of the first entry with sums inside of a workgroup
++    uint32_t prefixOffset = 0u;
++    /// Index of the first entry with sums of entire workgroups
++    uint32_t sumOffset = 0u;
++    /// Total number of geometry shader invocations
++    uint32_t invocations = 0u;
++    /// Number of invocations that the scratch buffer has space for
++    uint32_t maxInvocations = 0u;
++    /// Number of geometry shader instances
++    uint32_t gsInstances = 0u;
++    /// Number of streams
++    uint32_t streamCount = 0u;
++    /// Whether to use fixed primitive counts
++    uint32_t isFixed = 0u;
++    /// Number of vertices per output primitive
++    uint32_t outputVertices = 0u;
++    /// Number of points that make up one actual primitive
++    uint32_t pointsPerPrimitive = 1u;
++    /// Unused
++    uint32_t reserved = 0u;
++    /// Number of primitives for each invocation if fixed
++    std::array<uint32_t, MaxNumXfbStreams> fixedPrimitives = { };
++    /// Number of primitives that can be written, set by the GPU
++    std::array<uint32_t, MaxNumXfbStreams> capacity = { };
++    /// Dispatch parameters
++    VkDispatchIndirectCommand dispatchArgs = { };
++    uint32_t dispatchPadding = 0u;
++    /// Where to write query results, or zero
++    std::array<VkDeviceAddress, MaxNumXfbStreams> queryAddress = { };
++    /// Buffers
++    std::array<DxvkGsEmulationXfbBuffer, MaxNumXfbBuffers> buffers = { };
++  };
++
++  static_assert(offsetof(DxvkGsEmulationXfbData, queryAddress) == 96u);
++  static_assert(offsetof(DxvkGsEmulationXfbData, buffers) == 128u);
++
++
++  /**
++   * \brief Push data of merged shaders
++   *
++   * Vertex shaders only use the first member.
++   */
++  struct DxvkGsEmulationPushData {
++    /// Address of \c DxvkGsEmulationData
++    VkDeviceAddress drawData = 0u;
++    /// Address of \c DxvkGsEmulationXfbData
++    VkDeviceAddress xfbData = 0u;
++    /// Whether to count or to write primitives
++    uint32_t writeVertices = 0u;
++    uint32_t reserved = 0u;
++  };
++
++
++  /**
++   * \brief Where draw parameters come from
++   */
++  enum class DxvkGsEmulationSourceType : uint32_t {
++    Direct        = 0u, ///< Known in advance
++    Draw          = 1u, ///< \c VkDrawIndirectCommand
++    DrawIndexed   = 2u, ///< \c VkDrawIndexedIndirectCommand
++    Counter       = 3u, ///< Stream output counter
++  };
++
++
++  /**
++   * \brief Draw parameters
++   */
++  struct DxvkGsEmulationDraw {
++    DxvkGsEmulationSourceType source = DxvkGsEmulationSourceType::Direct;
++    /// Parameters for direct draws. Indices are vertices for non-indexed draws.
++    VkDrawIndexedIndirectCommand args = { };
++    /// Buffer that contains the parameters otherwise
++    DxvkBufferSlice buffer = { };
++    /// Vertex stride and first byte for stream output counters
++    uint32_t counterDivisor = 1u;
++    uint32_t counterBias = 0u;
++  };
++
++
++  /**
++   * \brief Helper passes
++   */
++  enum class DxvkGsEmulationPass : uint32_t {
++    Prepare       = 0u, ///< Read draw parameters written by the GPU
++    Scan          = 1u, ///< Sum up primitive counts within a workgroup
++    Commit        = 2u, ///< Compute offsets, update counters and queries
++  };
++
++
++  /**
++   * \brief Helper shader arguments
++   */
++  struct DxvkGsEmulationArgs {
++    VkDeviceAddress           drawData = 0u;
++    VkDeviceAddress           xfbData = 0u;
++    VkDeviceAddress           source = 0u;
++    DxvkGsEmulationSourceType sourceType = DxvkGsEmulationSourceType::Direct;
++    DxvkGsEmulationPass       pass = DxvkGsEmulationPass::Prepare;
++    uint32_t                  inputVertices = 1u;
++    uint32_t                  isStrip = 0u;
++    uint32_t                  invocationsPerPrimitive = 1u;
++    uint32_t                  pointsPerPrimitive = 1u;
++    uint32_t                  counterDivisor = 1u;
++    uint32_t                  counterBias = 0u;
++  };
++
++
++  /**
++   * \brief Vertex component encodings
++   */
++  enum class DxvkGsEmulationFormat : uint32_t {
++    Raw     = 0u, ///< Unsigned integer or 32-bit float
++    SInt    = 1u,
++    UNorm   = 2u,
++    SNorm   = 3u,
++    UScaled = 4u,
++    SScaled = 5u,
++    Float   = 6u, ///< 16-bit float
++    UFloat  = 7u, ///< 10-bit and 11-bit floats
++
++    /// Set for integer formats, where a missing component reads 1 instead of 1.0
++    IntegerBit = 1u << 8,
++  };
++
++
++  /**
++   * \brief Describes a vertex attribute format for the merged shader
++   *
++   * \param [in] format Vertex format
++   * \param [out] attribute Receives format, bit offsets and bit counts
++   * \returns Byte size of an element, or 0 if the format is not supported
++   */
++  uint32_t describeGsEmulationFormat(
++          VkFormat                    format,
++          DxvkGsEmulationAttribute&   attribute);
++
++
++  /**
++   * \brief Merged shader and its parameters
++   */
++  struct DxvkGsEmulationShader {
++    Rc<DxvkShader>            shader;
++    DxvkGsEmulationInfo       info;
++  };
++
++
++  /**
++   * \brief Pipeline for the helper passes
++   */
++  class DxvkMetaGsEmulationObjects {
++
++  public:
++
++    DxvkMetaGsEmulationObjects(DxvkDevice* device);
++
++    ~DxvkMetaGsEmulationObjects();
++
++    const DxvkPipelineLayout* getLayout() const {
++      return m_layout;
++    }
++
++    VkPipeline getPipeline() const {
++      return m_pipeline;
++    }
++
++  private:
++
++    DxvkDevice*               m_device = nullptr;
++    const DxvkPipelineLayout* m_layout = nullptr;
++    VkPipeline                m_pipeline = VK_NULL_HANDLE;
++
++  };
++
++}
+--- a/src/dxvk/src/dxvk/dxvk_objects.h
++++ b/src/dxvk/src/dxvk/dxvk_objects.h
+@@ -3,6 +3,7 @@
+ #include "dxvk_descriptor_info.h"
+ #include "dxvk_gpu_event.h"
+ #include "dxvk_gpu_query.h"
++#include "dxvk_gs_emulation.h"
+ #include "dxvk_memory.h"
+ #include "dxvk_meta_blit.h"
+ #include "dxvk_meta_clear.h"
+@@ -81,6 +82,10 @@
+     DxvkMetaResolveObjects& metaResolve() {
+       return m_metaResolve.get(m_device);
+     }
++
++    DxvkMetaGsEmulationObjects& metaGsEmulation() {
++      return m_metaGsEmulation.get(m_device);
++    }
+     
+   private:
+ 
+@@ -102,6 +107,7 @@
+     Lazy<DxvkMetaClearObjects>    m_metaClear;
+     Lazy<DxvkMetaCopyObjects>     m_metaCopy;
+     Lazy<DxvkMetaResolveObjects>  m_metaResolve;
++    Lazy<DxvkMetaGsEmulationObjects> m_metaGsEmulation;
+ 
+   };
+ 
+--- a/src/dxvk/src/dxvk/dxvk_pipelayout.h
++++ b/src/dxvk/src/dxvk/dxvk_pipelayout.h
+@@ -135,6 +135,15 @@
+       m_dirtyMask &= ~(computeMask(stages, DxvkDescriptorClass::All));
+     }
+ 
++    /**
++     * \brief Marks geometry shader changes as vertex shader changes
++     *
++     * Used if one vertex shader does the work of both stages.
++     */
++    void forwardGeometryToVertexStage() {
++      m_dirtyMask |= (m_dirtyMask & computeMask(VK_SHADER_STAGE_GEOMETRY_BIT, DxvkDescriptorClass::All)) >> 3u;
++    }
++
+     bool hasDirtyResources(VkShaderStageFlags stages) const {
+       return bool(m_dirtyMask & computeMask(stages, DxvkDescriptorClass::All));
+     }
+--- a/src/dxvk/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/src/dxvk/dxvk_pipemanager.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_pipemanager.h"
++#include "dxvk_shader_gs.h"
+ 
+ namespace dxvk {
+ 
+@@ -494,6 +495,51 @@
+   }
+ 
+   
++  const DxvkGsEmulationShader* DxvkPipelineManager::createGsEmulationShader(
++    const Rc<DxvkShader>&             vs,
++    const Rc<DxvkShader>&             gs,
++          DxvkGsEmulationMode         mode) {
++    std::lock_guard<dxvk::mutex> lock(m_pipelineMutex);
++
++    auto [entry, isNew] = m_gsEmulationShaders.emplace(std::piecewise_construct,
++      std::tuple(DxvkShader::getCookie(vs), DxvkShader::getCookie(gs), mode), std::tuple());
++
++    if (isNew) {
++      auto vsIr = dynamic_cast<DxvkIrShader*>(vs.ptr());
++      auto gsIr = dynamic_cast<DxvkIrShader*>(gs.ptr());
++
++      if (vsIr && gsIr && vsIr->getConverter() && gsIr->getConverter()) {
++        try {
++          // Everything specific to the geometry shader is resolved when merging
++          DxvkIrShaderCreateInfo info = gsIr->getShaderCreateInfo();
++
++          Rc<DxvkGsEmulationConverter> converter = new DxvkGsEmulationConverter(
++            vsIr->getConverter(), gsIr->getConverter(), info, mode);
++
++          info.rasterizedStream = 0;
++          info.xfbEntries = { };
++
++          Rc<DxvkIrShader> shader = new DxvkIrShader(info, converter);
++
++          if (shader->isValid()) {
++            entry->second.info = converter->getInfo();
++            entry->second.shader = std::move(shader);
++          }
++        } catch (const DxvkError& e) {
++          Logger::err(e.message());
++        }
++      }
++
++      if (!entry->second.shader) {
++        Logger::err(str::format("Cannot emulate geometry shader ",
++          gs->debugName(), " with vertex shader ", vs->debugName()));
++      }
++    }
++
++    return entry->second.shader ? &entry->second : nullptr;
++  }
++
++
+   DxvkShaderPipelineLibrary* DxvkPipelineManager::createShaderPipelineLibrary(
+     const DxvkShaderPipelineLibraryKey& key) {
+     std::lock_guard<dxvk::mutex> lock(m_pipelineMutex);
+--- a/src/dxvk/src/dxvk/dxvk_pipemanager.h
++++ b/src/dxvk/src/dxvk/dxvk_pipemanager.h
+@@ -1,12 +1,14 @@
+ 
+ #pragma once
+ 
++#include <map>
+ #include <mutex>
+ #include <queue>
+ #include <unordered_map>
+ 
+ #include "dxvk_compute.h"
+ #include "dxvk_graphics.h"
++#include "dxvk_gs_emulation.h"
+ 
+ namespace dxvk {
+ 
+@@ -283,6 +285,20 @@
+      */
+     DxvkGraphicsPipeline* createGraphicsPipeline(
+       const DxvkGraphicsPipelineShaders& shaders);
++
++    /**
++     * \brief Retrieves a shader that emulates a geometry shader
++     *
++     * \param [in] vs Vertex shader
++     * \param [in] gs Geometry shader
++     * \param [in] mode Whether to rasterize or to write buffers
++     * \returns Shader that does the work of both, or \c nullptr
++     *    if the given shaders are not supported.
++     */
++    const DxvkGsEmulationShader* createGsEmulationShader(
++      const Rc<DxvkShader>&             vs,
++      const Rc<DxvkShader>&             gs,
++            DxvkGsEmulationMode         mode);
+ 
+     /**
+      * \brief Creates a pipeline library with a given set of shaders
+@@ -434,6 +450,10 @@
+       DxvkGraphicsPipeline,
+       DxvkHash, DxvkEq> m_graphicsPipelines;
+ 
++    std::map<
++      std::tuple<uint32_t, uint32_t, DxvkGsEmulationMode>,
++      DxvkGsEmulationShader> m_gsEmulationShaders;
++
+     DxvkShaderPipelineLibrary* createPipelineLibraryLocked(
+       const DxvkShaderPipelineLibraryKey& key);
+ 
+--- a/src/dxvk/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/src/dxvk/dxvk_queue.cpp
+@@ -151,7 +151,9 @@
+       }
+ 
+       // Submit command buffer to device
+-      if (m_lastError != VK_ERROR_DEVICE_LOST) {
++      if (testGpuError("lose")) {
++        entry.result = VK_ERROR_DEVICE_LOST;
++      } else if (m_lastError != VK_ERROR_DEVICE_LOST) {
+         std::lock_guard<dxvk::mutex> lock(m_mutexQueue);
+ 
+         if (m_callback)
+@@ -211,12 +213,26 @@
+           Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", entry.result));
+           m_lastError = entry.result;
+ 
++          // Not DxvkDevice::waitForIdle, which would wait for this thread
+           if (m_lastError != VK_ERROR_DEVICE_LOST)
+-            m_device->waitForIdle();
++            m_device->vkd()->vkDeviceWaitIdle(m_device->vkd()->device());
+         }
+ 
+         m_submitQueue.pop();
+         m_submitCond.notify_all();
++
++        // This submission never gets to the other thread. Release what it
++        // uses, since somebody may already be waiting for exactly that.
++        if (!doForward && entry.submit.cmdList != nullptr) {
++          lock.unlock();
++
++          entry.submit.cmdList->setGpuEvents();
++          entry.submit.cmdList->notifyObjects();
++          entry.submit.cmdList = nullptr;
++
++          lock.lock();
++          m_finishCond.notify_all();
++        }
+       }
+ 
+       // Good time to invoke allocator tasks now since we
+@@ -267,12 +283,27 @@
+           waitInfo.pSemaphores = semaphores.data();
+           waitInfo.pValues = timelines.data();
+ 
+-          status = vk->vkWaitSemaphores(vk->device(), &waitInfo, ~0ull);
++          // Metal does not signal anything from a command buffer that failed,
++          // for example because another program made the GPU hang. The work of
++          // that one is lost, but waiting for it must end. The fence shows it,
++          // unless a part of the submission still waits for the failed one.
++          bool hasFence = entry.submit.cmdList->hasCompletionFence();
++          uint32_t seconds = 0u;
+ 
++          while ((status = vk->vkWaitSemaphores(vk->device(), &waitInfo, 1'000'000'000ull)) == VK_TIMEOUT) {
++            if ((hasFence && entry.submit.cmdList->waitCompletionFence(0u) == VK_SUCCESS) || ++seconds == 20u) {
++              Logger::err("DxvkSubmissionQueue: The GPU gave up a command buffer, its work is lost");
++              entry.submit.cmdList->signalSemaphores(m_semaphores, entry.timelines);
++            }
++          }
++
+           // No-op unless DXVK_MVK_COMPLETION_FENCE=1
+           if (status == VK_SUCCESS)
+             status = entry.submit.cmdList->waitCompletionFence();
+ 
++          if (status == VK_SUCCESS)
++            entry.submit.cmdList->setGpuEvents();
++
+           if (entry.latency.tracker && status == VK_SUCCESS)
+             entry.latency.tracker->notifyGpuExecutionEnd(entry.latency.frameId);
+         }
+@@ -283,8 +314,9 @@
+         if (status != VK_SUCCESS) {
+           m_lastError = status;
+ 
++          // Not DxvkDevice::waitForIdle, which would wait for this thread
+           if (status != VK_ERROR_DEVICE_LOST)
+-            m_device->waitForIdle();
++            vk->vkDeviceWaitIdle(vk->device());
+         }
+       } else if (entry.present.presenter != nullptr) {
+         // Signal the frame and then immediately destroy the reference.
+--- a/src/dxvk/src/dxvk/dxvk_sampler.cpp
++++ b/src/dxvk/src/dxvk/dxvk_sampler.cpp
+@@ -6,6 +6,12 @@
+ #include "dxvk_sampler.h"
+ 
+ namespace dxvk {
++
++#ifdef __APPLE__
++  // In dxvk_sampler_metal.cpp: windows.h and the Objective-C headers both define BOOL
++  void setMetalLodBias(float bias);
++#endif
++
+     
+   DxvkSampler::DxvkSampler(
+           DxvkSamplerPool*        pool,
+@@ -66,8 +72,16 @@
+ 
+     if (reductionInfo.reductionMode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE)
+       reductionInfo.pNext = std::exchange(samplerInfo.pNext, &reductionInfo);
++
++#ifdef __APPLE__
++    setMetalLodBias(samplerInfo.mipLodBias);
++#endif
+ 
+     m_descriptor = m_pool->m_descriptorHeap.createSampler(index, &samplerInfo);
++
++#ifdef __APPLE__
++    setMetalLodBias(0.0f);
++#endif
+   }
+ 
+ 
+--- /dev/null
++++ b/src/dxvk/src/dxvk/dxvk_sampler_metal.cpp
+@@ -0,0 +1,56 @@
++#include <mutex>
++
++#include <dlfcn.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++
++namespace dxvk {
++
++  // Metal has had a LOD bias in its samplers since macOS 26, but MoltenVK 1.4
++  // ignores the one of Vulkan. It makes the Metal sampler inside vkCreateSampler,
++  // on the same thread, so set the bias right there.
++  static thread_local float t_metalLodBias = 0.0f;
++
++  using MetalNewSampler = id (*)(id, SEL, id);
++  static MetalNewSampler s_metalNewSampler = nullptr;
++
++  static id metalNewSampler(id device, SEL sel, id descriptor) {
++    if (t_metalLodBias)
++      reinterpret_cast<void (*)(id, SEL, float)>(objc_msgSend)(descriptor, sel_registerName("setLodBias:"), t_metalLodBias);
++
++    return s_metalNewSampler(device, sel, descriptor);
++  }
++
++  static void hookMetalSamplers() {
++    static std::once_flag s_once;
++
++    std::call_once(s_once, [] {
++      auto createDevice = reinterpret_cast<id (*)()>(dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice"));
++      auto descriptorClass = objc_getClass("MTLSamplerDescriptor");
++      id device = createDevice ? createDevice() : nullptr;
++
++      if (!device || !descriptorClass)
++        return;
++
++      auto descriptor = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend)(id(descriptorClass), sel_registerName("new"));
++      auto method = class_getInstanceMethod(object_getClass(device), sel_registerName("newSamplerStateWithDescriptor:"));
++
++      if (method && class_respondsToSelector(object_getClass(descriptor), sel_registerName("setLodBias:"))) {
++        s_metalNewSampler = reinterpret_cast<MetalNewSampler>(method_getImplementation(method));
++        method_setImplementation(method, reinterpret_cast<IMP>(&metalNewSampler));
++      }
++
++      reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(descriptor, sel_registerName("release"));
++      reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(device, sel_registerName("release"));
++    });
++  }
++
++
++  void setMetalLodBias(float bias) {
++    if (bias)
++      hookMetalSamplers();
++
++    t_metalLodBias = bias;
++  }
++
++}
+--- a/src/dxvk/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/src/dxvk/dxvk_shader.cpp
+@@ -93,6 +93,9 @@
+     // Take ownership of the SPIR-V code buffer
+     auto& codeBuffer = m_codeBuffers[m_stageCount];
+     codeBuffer = std::move(code);
++
++    if (!codeBuffer.size())
++      m_valid = false;
+ 
+     auto& moduleInfo = m_moduleInfos[m_stageCount].moduleInfo;
+     moduleInfo = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, m_next };
+@@ -332,7 +335,7 @@
+           // Decompress code and generate identifier as needed
+           SpirvCodeBuffer spirvCode = this->getShaderCode(stage);
+ 
+-          if (!identifier->identifierSize)
++          if (!identifier->identifierSize && spirvCode.size())
+             this->generateModuleIdentifierLocked(identifier, spirvCode);
+ 
+           stageInfo.addStage(stage, std::move(spirvCode), nullptr);
+@@ -342,6 +345,9 @@
+       }
+     }
+ 
++    if (!stageInfo.isValid())
++      return { VK_NULL_HANDLE, 0 };
++
+     VkPipeline pipeline = VK_NULL_HANDLE;
+ 
+     if (stageMask & VK_SHADER_STAGE_VERTEX_BIT)
+--- a/src/dxvk/src/dxvk/dxvk_shader.h
++++ b/src/dxvk/src/dxvk/dxvk_shader.h
+@@ -396,6 +396,15 @@
+     }
+ 
+     /**
++     * \brief Checks whether there is code for all stages
++     *
++     * If not, creating a pipeline must not be attempted.
++     */
++    bool isValid() const {
++      return m_valid;
++    }
++
++    /**
+      * \brief Queries shader stage infos
+      * \returns Pointer to shader stage infos
+      */
+@@ -431,6 +440,8 @@
+ 
+     const DxvkDevice* m_device;
+ 
++    bool m_valid = true;
++
+     struct ShaderModuleIdentifier {
+       VkPipelineShaderStageModuleIdentifierCreateInfoEXT createInfo;
+       std::array<uint8_t, VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT> data;
+--- a/src/dxvk/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/src/dxvk/dxvk_shader_cache.cpp
+@@ -312,6 +312,10 @@
+ 
+ 
+   bool DxvkShaderCache::writeShaderToCache(DxvkIrShader& shader) {
++    // There is nothing to store if the shader could not be converted
++    if (!shader.isValid())
++      return true;
++
+     auto entry = writeShaderBinary(m_binFile, shader);
+ 
+     if (!entry)
+--- /dev/null
++++ b/src/dxvk/src/dxvk/dxvk_shader_gs.cpp
+@@ -0,0 +1,1908 @@
++#include <map>
++#include <vector>
++
++#include "dxvk_device.h"
++#include "dxvk_shader_gs.h"
++
++#include <dxvk_gs_helper.h>
++
++#include "../util/log/log.h"
++#include "../util/util_error.h"
++#include "../util/util_small_vector.h"
++
++namespace dxvk {
++
++  using namespace dxbc_spv;
++
++  uint32_t describeGsEmulationFormat(
++          VkFormat                    format,
++          DxvkGsEmulationAttribute&   attribute) {
++    using F = DxvkGsEmulationFormat;
++
++    struct Component {
++      uint8_t offset;
++      uint8_t count;
++    };
++
++    auto set = [&attribute] (F encoding, bool isInteger, uint32_t byteSize,
++        Component x, Component y = { }, Component z = { }, Component w = { }) {
++      attribute.format = uint32_t(encoding) | (isInteger ? uint32_t(F::IntegerBit) : 0u);
++      attribute.bitOffsets = x.offset | (y.offset << 8) | (z.offset << 16) | (uint32_t(w.offset) << 24);
++      attribute.bitCounts = x.count | (y.count << 8) | (z.count << 16) | (uint32_t(w.count) << 24);
++      return byteSize;
++    };
++
++    constexpr Component a8  = {  0,  8 }, b8  = {  8,  8 }, c8  = { 16,  8 }, d8 = { 24, 8 };
++    constexpr Component a16 = {  0, 16 }, b16 = { 16, 16 }, c16 = { 32, 16 }, d16 = { 48, 16 };
++    constexpr Component a32 = {  0, 32 }, b32 = { 32, 32 }, c32 = { 64, 32 }, d32 = { 96, 32 };
++    constexpr Component a10 = {  0, 10 }, b10 = { 10, 10 }, c10 = { 20, 10 }, d2 = { 30, 2 };
++
++    switch (format) {
++      case VK_FORMAT_R8_UNORM:                  return set(F::UNorm, false, 1u, a8);
++      case VK_FORMAT_R8_SNORM:                  return set(F::SNorm, false, 1u, a8);
++      case VK_FORMAT_R8_UINT:                   return set(F::Raw,   true,  1u, a8);
++      case VK_FORMAT_R8_SINT:                   return set(F::SInt,  true,  1u, a8);
++      case VK_FORMAT_R8G8_UNORM:                return set(F::UNorm, false, 2u, a8, b8);
++      case VK_FORMAT_R8G8_SNORM:                return set(F::SNorm, false, 2u, a8, b8);
++      case VK_FORMAT_R8G8_UINT:                 return set(F::Raw,   true,  2u, a8, b8);
++      case VK_FORMAT_R8G8_SINT:                 return set(F::SInt,  true,  2u, a8, b8);
++      case VK_FORMAT_R8G8B8A8_UNORM:            return set(F::UNorm, false, 4u, a8, b8, c8, d8);
++      case VK_FORMAT_R8G8B8A8_SNORM:            return set(F::SNorm, false, 4u, a8, b8, c8, d8);
++      case VK_FORMAT_R8G8B8A8_USCALED:          return set(F::UScaled, false, 4u, a8, b8, c8, d8);
++      case VK_FORMAT_R8G8B8A8_SSCALED:          return set(F::SScaled, false, 4u, a8, b8, c8, d8);
++      case VK_FORMAT_R8G8B8A8_UINT:             return set(F::Raw,   true,  4u, a8, b8, c8, d8);
++      case VK_FORMAT_R8G8B8A8_SINT:             return set(F::SInt,  true,  4u, a8, b8, c8, d8);
++      case VK_FORMAT_B8G8R8A8_UNORM:            return set(F::UNorm, false, 4u, c8, b8, a8, d8);
++
++      case VK_FORMAT_R16_UNORM:                 return set(F::UNorm, false, 2u, a16);
++      case VK_FORMAT_R16_SNORM:                 return set(F::SNorm, false, 2u, a16);
++      case VK_FORMAT_R16_UINT:                  return set(F::Raw,   true,  2u, a16);
++      case VK_FORMAT_R16_SINT:                  return set(F::SInt,  true,  2u, a16);
++      case VK_FORMAT_R16_SFLOAT:                return set(F::Float, false, 2u, a16);
++      case VK_FORMAT_R16G16_UNORM:              return set(F::UNorm, false, 4u, a16, b16);
++      case VK_FORMAT_R16G16_SNORM:              return set(F::SNorm, false, 4u, a16, b16);
++      case VK_FORMAT_R16G16_SSCALED:            return set(F::SScaled, false, 4u, a16, b16);
++      case VK_FORMAT_R16G16_UINT:               return set(F::Raw,   true,  4u, a16, b16);
++      case VK_FORMAT_R16G16_SINT:               return set(F::SInt,  true,  4u, a16, b16);
++      case VK_FORMAT_R16G16_SFLOAT:             return set(F::Float, false, 4u, a16, b16);
++      case VK_FORMAT_R16G16B16A16_UNORM:        return set(F::UNorm, false, 8u, a16, b16, c16, d16);
++      case VK_FORMAT_R16G16B16A16_SNORM:        return set(F::SNorm, false, 8u, a16, b16, c16, d16);
++      case VK_FORMAT_R16G16B16A16_SSCALED:      return set(F::SScaled, false, 8u, a16, b16, c16, d16);
++      case VK_FORMAT_R16G16B16A16_UINT:         return set(F::Raw,   true,  8u, a16, b16, c16, d16);
++      case VK_FORMAT_R16G16B16A16_SINT:         return set(F::SInt,  true,  8u, a16, b16, c16, d16);
++      case VK_FORMAT_R16G16B16A16_SFLOAT:       return set(F::Float, false, 8u, a16, b16, c16, d16);
++
++      case VK_FORMAT_R32_SFLOAT:                return set(F::Raw,   false, 4u, a32);
++      case VK_FORMAT_R32G32_SFLOAT:             return set(F::Raw,   false, 8u, a32, b32);
++      case VK_FORMAT_R32G32B32_SFLOAT:          return set(F::Raw,   false, 12u, a32, b32, c32);
++      case VK_FORMAT_R32G32B32A32_SFLOAT:       return set(F::Raw,   false, 16u, a32, b32, c32, d32);
++
++      case VK_FORMAT_R32_UINT:
++      case VK_FORMAT_R32_SINT:                  return set(F::Raw,   true,  4u, a32);
++      case VK_FORMAT_R32G32_UINT:
++      case VK_FORMAT_R32G32_SINT:               return set(F::Raw,   true,  8u, a32, b32);
++      case VK_FORMAT_R32G32B32_UINT:
++      case VK_FORMAT_R32G32B32_SINT:            return set(F::Raw,   true,  12u, a32, b32, c32);
++      case VK_FORMAT_R32G32B32A32_UINT:
++      case VK_FORMAT_R32G32B32A32_SINT:         return set(F::Raw,   true,  16u, a32, b32, c32, d32);
++
++      case VK_FORMAT_A2B10G10R10_UNORM_PACK32:  return set(F::UNorm, false, 4u, a10, b10, c10, d2);
++      case VK_FORMAT_A2B10G10R10_SNORM_PACK32:  return set(F::SNorm, false, 4u, a10, b10, c10, d2);
++      case VK_FORMAT_A2B10G10R10_UINT_PACK32:   return set(F::Raw,   true,  4u, a10, b10, c10, d2);
++      case VK_FORMAT_B10G11R11_UFLOAT_PACK32:   return set(F::UFloat, false, 4u, { 0, 11 }, { 11, 11 }, { 22, 10 });
++
++      default:
++        return 0u;
++    }
++  }
++
++
++  DxvkMetaGsEmulationObjects::DxvkMetaGsEmulationObjects(DxvkDevice* device)
++  : m_device(device) {
++    m_layout = m_device->createBuiltInPipelineLayout(0u,
++      VK_SHADER_STAGE_COMPUTE_BIT, sizeof(DxvkGsEmulationArgs), 0u, nullptr);
++
++    m_pipeline = m_device->createBuiltInComputePipeline(m_layout,
++      util::DxvkBuiltInShaderStage(dxvk_gs_helper, nullptr));
++  }
++
++
++  DxvkMetaGsEmulationObjects::~DxvkMetaGsEmulationObjects() {
++    auto vk = m_device->vkd();
++    vk->vkDestroyPipeline(vk->device(), m_pipeline, nullptr);
++  }
++
++
++  /**
++   * \brief Merges a vertex and a geometry shader
++   *
++   * The result is a vertex shader that returns one of the vertices that the
++   * geometry shader emits, or a compute shader that does the stream output.
++   *
++   * Works on the code that the DXBC converter emits, before any lowering:
++   * inputs and outputs are accessed one component at a time there, and control
++   * flow is still structured.
++   */
++  class DxvkGsMerger {
++
++  public:
++
++    DxvkGsMerger(
++            ir::Builder&              builder,
++            ir::Builder&              vs,
++            ir::Builder&              gs,
++      const DxvkIrShaderCreateInfo&   gsInfo,
++            DxvkGsEmulationMode       mode)
++    : b(builder), m_vs({ vs }), m_gs({ gs }), m_gsInfo(gsInfo),
++      m_isCompute(mode == DxvkGsEmulationMode::StreamOutput),
++      m_stream(gsInfo.rasterizedStream) { }
++
++    DxvkGsEmulationInfo run() {
++      scanGsModes();
++
++      m_mainFn = b.add(ir::Op::Function(ir::ScalarType::eVoid));
++      m_entry = b.add(ir::Op::EntryPoint(m_mainFn, m_isCompute
++        ? ir::ShaderStage::eCompute : ir::ShaderStage::eVertex));
++      b.add(ir::Op::DebugName(m_mainFn, "main"));
++
++      declareState();
++
++      importDeclarations(m_vs, false);
++      importDeclarations(m_gs, true);
++
++      if (m_isCompute)
++        setupStreamOutput();
++      else
++        declareCapturedOutputs();
++
++      auto fetchFn = emitFetchFunction();
++
++      importCode(m_vs, false);
++      importCode(m_gs, true);
++
++      if (m_isCompute)
++        emitComputeMain(fetchFn);
++      else
++        emitVertexMain(fetchFn);
++
++      return m_info;
++    }
++
++  private:
++
++    struct Source {
++      ir::Builder& code;
++
++      std::vector<ir::SsaDef> map = { };
++      std::vector<ir::SsaDef> fixups = { };
++      ir::SsaDef mainFn = { };
++
++      ir::SsaDef lookup(ir::SsaDef def) const {
++        return def.getId() < map.size() ? map[def.getId()] : ir::SsaDef();
++      }
++
++      void set(ir::SsaDef oldDef, ir::SsaDef newDef) {
++        if (oldDef.getId() >= map.size())
++          map.resize(std::max<size_t>(oldDef.getId() + 1u, code.getDefCount()));
++
++        map[oldDef.getId()] = newDef;
++      }
++    };
++
++    struct GsOutput {
++      ir::SsaDef  dcl = { };
++      ir::Type    type = { };
++      uint32_t    key = 0u;
++      uint32_t    components = 0u;
++      bool        isScalar = false;
++    };
++
++    // Component of a geometry shader output that is written to a buffer
++    struct XfbOutput {
++      uint32_t    key = 0u;
++      uint32_t    buffer = 0u;
++      uint32_t    offset = 0u;
++      uint32_t    slot = 0u;
++    };
++
++    struct XfbStream {
++      uint32_t    stream = 0u;
++      ir::SsaDef  stripPos = { };
++      ir::SsaDef  count = { };
++      ir::SsaDef  first = { };
++      ir::SsaDef  limit = { };
++
++      std::vector<XfbOutput> outputs = { };
++    };
++
++    struct VsInput {
++      uint32_t    location = 0u;
++      uint32_t    componentMask = 0u;
++    };
++
++    ir::Builder&  b;
++
++    Source        m_vs;
++    Source        m_gs;
++
++    const DxvkIrShaderCreateInfo& m_gsInfo;
++
++    bool          m_isCompute = false;
++    int32_t       m_stream = 0;
++
++    DxvkGsEmulationInfo m_info = { };
++
++    ir::SsaDef    m_mainFn = { };
++    ir::SsaDef    m_entry = { };
++
++    ir::SsaDef    m_vertexIn = { };
++    ir::SsaDef    m_instanceIn = { };
++    ir::SsaDef    m_threadIn = { };
++    ir::SsaDef    m_dataAddress = { };
++    ir::SsaDef    m_xfbAddress = { };
++    ir::SsaDef    m_xfbWrite = { };
++
++    // Set up by the main function
++    ir::SsaDef    m_corner = { };
++    ir::SsaDef    m_primitive = { };
++    ir::SsaDef    m_instance = { };
++    ir::SsaDef    m_gsInstance = { };
++
++    // Written when fetching vertices
++    ir::SsaDef    m_vertexId = { };
++    ir::SsaDef    m_primitiveValid = { };
++    ir::SsaDef    m_stripStart = { };
++
++    // Used to find the requested vertex of the requested primitive
++    ir::SsaDef    m_targetCorner = { };
++    ir::SsaDef    m_targetPrimitive = { };
++    ir::SsaDef    m_stripBase = { };
++    ir::SsaDef    m_stripPos = { };
++    ir::SsaDef    m_stripFirst = { };
++    ir::SsaDef    m_stripWanted = { };
++    ir::SsaDef    m_found = { };
++
++    // Vertex shader outputs for all vertices, vertex shader inputs,
++    // and geometry shader outputs. Components are found by their key.
++    ir::SsaDef    m_vsOutArray = { };
++    ir::SsaDef    m_gsOutArray = { };
++
++    std::map<uint32_t, uint32_t>    m_vsOutSlots;
++    std::map<uint32_t, ir::SsaDef>  m_vsInTmps;
++    std::map<uint32_t, ir::SsaDef>  m_gsOutTmps;
++    std::map<uint32_t, uint32_t>    m_gsOutSlots;
++
++    std::map<uint32_t, uint32_t>    m_fpModes;
++
++    // Last few vertices of all streams
++    ir::SsaDef    m_xfbArray = { };
++
++    std::vector<XfbStream>          m_xfbStreams;
++
++    std::vector<VsInput>            m_vsInputs;
++    std::vector<GsOutput>           m_gsOutputs;
++
++
++    // Unique number for an I/O component. Built-ins and
++    // regular I/O variables are distinct from each other,
++    // and so are the streams of a geometry shader.
++    static uint32_t makeKey(const ir::Op& dcl, uint32_t component) {
++      uint32_t first = dcl.getFirstLiteralOperandIndex();
++
++      if (dcl.getOpCode() == ir::OpCode::eDclInputBuiltIn
++       || dcl.getOpCode() == ir::OpCode::eDclOutputBuiltIn)
++        return 0x10000u | (uint32_t(dcl.getOperand(first)) << 8) | component;
++
++      return (uint32_t(dcl.getOperand(first)) << 8) | (uint32_t(dcl.getOperand(first + 1u)) + component);
++    }
++
++
++    static uint32_t makeOutputKey(const ir::Op& dcl, uint32_t component) {
++      return (getStream(dcl) << 20) | makeKey(dcl, component);
++    }
++
++
++    static uint32_t getStream(const ir::Op& dcl) {
++      uint32_t index = dcl.getFirstLiteralOperandIndex()
++        + (dcl.getOpCode() == ir::OpCode::eDclOutputBuiltIn ? 1u : 2u);
++
++      return index < dcl.getOperandCount() ? uint32_t(dcl.getOperand(index)) : 0u;
++    }
++
++
++    static ir::BuiltIn getBuiltIn(const ir::Op& dcl) {
++      return ir::BuiltIn(dcl.getOperand(dcl.getFirstLiteralOperandIndex()));
++    }
++
++
++    static uint32_t getComponentCount(const ir::Op& dcl, bool isPerVertexArray) {
++      const auto& type = dcl.getType();
++      uint32_t dims = type.getArrayDimensions() - (isPerVertexArray ? 1u : 0u);
++
++      if (dims > 1u)
++        throw DxvkError("Geometry shader emulation: Unsupported variable type");
++
++      return dims ? type.getArraySize(0u) : type.getBaseType(0u).getVectorSize();
++    }
++
++
++    ir::SsaDef emit(ir::Op op) {
++      return op.isDeclarative()
++        ? b.add(std::move(op))
++        : b.addBefore(m_insert, std::move(op));
++    }
++
++
++    ir::SsaDef u32(uint32_t value) {
++      return b.makeConstant(value);
++    }
++
++
++    ir::SsaDef load(ir::SsaDef tmp) {
++      return emit(ir::Op::TmpLoad(ir::ScalarType::eU32, tmp));
++    }
++
++
++    void store(ir::SsaDef tmp, ir::SsaDef value) {
++      emit(ir::Op::TmpStore(tmp, value));
++    }
++
++
++    ir::SsaDef declareTmp() {
++      return b.add(ir::Op::DclTmp(ir::ScalarType::eU32, m_entry));
++    }
++
++
++    // Moves scalars of any type to and from 32-bit integers
++    ir::SsaDef toBits(ir::SsaDef value) {
++      auto type = b.getOp(value).getType();
++
++      if (!type.isScalarType())
++        throw DxvkError("Geometry shader emulation: Unsupported I/O type");
++
++      switch (type.getBaseType(0u).getBaseType()) {
++        case ir::ScalarType::eU32:
++          return value;
++
++        case ir::ScalarType::eUnknown:
++          return emit(ir::Op::ConsumeAs(ir::ScalarType::eU32, value));
++
++        case ir::ScalarType::eI32:
++        case ir::ScalarType::eF32:
++          return emit(ir::Op::Cast(ir::ScalarType::eU32, value));
++
++        case ir::ScalarType::eMinF10:
++        case ir::ScalarType::eMinF16:
++        case ir::ScalarType::eF16:
++          return emit(ir::Op::Cast(ir::ScalarType::eU32,
++            emit(ir::Op::ConvertFtoF(ir::ScalarType::eF32, value))));
++
++        case ir::ScalarType::eMinI16:
++        case ir::ScalarType::eI16:
++          return emit(ir::Op::Cast(ir::ScalarType::eU32,
++            emit(ir::Op::ConvertItoI(ir::ScalarType::eI32, value))));
++
++        case ir::ScalarType::eMinU16:
++        case ir::ScalarType::eU16:
++          return emit(ir::Op::ConvertItoI(ir::ScalarType::eU32, value));
++
++        case ir::ScalarType::eBool:
++          return emit(ir::Op::Select(ir::ScalarType::eU32, value, u32(~0u), u32(0u)));
++
++        default:
++          throw DxvkError("Geometry shader emulation: Unsupported I/O type");
++      }
++    }
++
++
++    ir::SsaDef fromBits(const ir::Type& type, ir::SsaDef value) {
++      if (!type.isScalarType())
++        throw DxvkError("Geometry shader emulation: Unsupported I/O type");
++
++      switch (type.getBaseType(0u).getBaseType()) {
++        case ir::ScalarType::eU32:
++          return value;
++
++        case ir::ScalarType::eUnknown:
++          return emit(ir::Op::ConsumeAs(type, value));
++
++        case ir::ScalarType::eI32:
++        case ir::ScalarType::eF32:
++          return emit(ir::Op::Cast(type, value));
++
++        case ir::ScalarType::eMinF10:
++        case ir::ScalarType::eMinF16:
++        case ir::ScalarType::eF16:
++          return emit(ir::Op::ConvertFtoF(type,
++            emit(ir::Op::Cast(ir::ScalarType::eF32, value))));
++
++        case ir::ScalarType::eMinI16:
++        case ir::ScalarType::eI16:
++          return emit(ir::Op::ConvertItoI(type,
++            emit(ir::Op::Cast(ir::ScalarType::eI32, value))));
++
++        case ir::ScalarType::eMinU16:
++        case ir::ScalarType::eU16:
++          return emit(ir::Op::ConvertItoI(type, value));
++
++        case ir::ScalarType::eBool:
++          return emit(ir::Op::INe(ir::ScalarType::eBool, value, u32(0u)));
++
++        default:
++          throw DxvkError("Geometry shader emulation: Unsupported I/O type");
++      }
++    }
++
++
++    void scanGsModes() {
++      auto [a, e] = m_gs.code.getDeclarations();
++
++      uint32_t maxVertices = 0u;
++
++      for (auto op = a; op != e; op++) {
++        switch (op->getOpCode()) {
++          case ir::OpCode::eSetGsInstances:
++            m_info.instances = std::max(1u, uint32_t(op->getOperand(1u)));
++            break;
++
++          case ir::OpCode::eSetGsOutputVertices:
++            maxVertices = uint32_t(op->getOperand(1u));
++            break;
++
++          case ir::OpCode::eSetGsInputPrimitive:
++            switch (ir::PrimitiveType(op->getOperand(1u))) {
++              case ir::PrimitiveType::ePoints:       m_info.inputVertices = 1u; break;
++              case ir::PrimitiveType::eLines:        m_info.inputVertices = 2u; break;
++              case ir::PrimitiveType::eTriangles:    m_info.inputVertices = 3u; break;
++              case ir::PrimitiveType::eLinesAdj:     m_info.inputVertices = 4u; break;
++              case ir::PrimitiveType::eTrianglesAdj: m_info.inputVertices = 6u; break;
++              default: throw DxvkError("Geometry shader emulation: Unsupported input primitive");
++            }
++            break;
++
++          case ir::OpCode::eSetGsOutputPrimitive:
++            switch (ir::PrimitiveType(op->getOperand(1u))) {
++              case ir::PrimitiveType::ePoints:
++                m_info.outputVertices = 1u;
++                m_info.outputTopology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
++                break;
++
++              case ir::PrimitiveType::eLines:
++                m_info.outputVertices = 2u;
++                m_info.outputTopology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
++                break;
++
++              case ir::PrimitiveType::eTriangles:
++                m_info.outputVertices = 3u;
++                m_info.outputTopology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
++                break;
++
++              default:
++                throw DxvkError("Geometry shader emulation: Unsupported output primitive");
++            }
++            break;
++
++          default:
++            break;
++        }
++      }
++
++      if (!m_info.inputVertices || !m_info.outputVertices)
++        throw DxvkError("Geometry shader emulation: Incomplete geometry shader");
++
++      if (maxVertices >= m_info.outputVertices)
++        m_info.maxPrimitives = maxVertices - m_info.outputVertices + 1u;
++    }
++
++
++    void declareState() {
++      auto stage = m_isCompute ? ir::ShaderStage::eCompute : ir::ShaderStage::eVertex;
++
++      m_dataAddress = b.add(ir::Op::DclPushData(ir::ScalarType::eU64,
++        m_entry, offsetof(DxvkGsEmulationPushData, drawData), stage));
++      b.add(ir::Op::DebugName(m_dataAddress, "drawData"));
++
++      if (m_isCompute) {
++        b.add(ir::Op::SetCsWorkgroupSize(m_entry, DxvkGsEmulationGroupSize, 1u, 1u));
++
++        m_threadIn = b.add(ir::Op::DclInputBuiltIn(ir::Type(ir::ScalarType::eU32, 3u),
++          m_entry, ir::BuiltIn::eGlobalThreadId));
++
++        m_xfbAddress = b.add(ir::Op::DclPushData(ir::ScalarType::eU64,
++          m_entry, offsetof(DxvkGsEmulationPushData, xfbData), stage));
++        b.add(ir::Op::DebugName(m_xfbAddress, "xfbData"));
++
++        m_xfbWrite = b.add(ir::Op::DclPushData(ir::ScalarType::eU32,
++          m_entry, offsetof(DxvkGsEmulationPushData, writeVertices), stage));
++        b.add(ir::Op::DebugName(m_xfbWrite, "writeVertices"));
++      } else {
++        m_vertexIn = b.add(ir::Op::DclInputBuiltIn(ir::ScalarType::eU32, m_entry, ir::BuiltIn::eVertexId));
++        m_instanceIn = b.add(ir::Op::DclInputBuiltIn(ir::ScalarType::eU32, m_entry, ir::BuiltIn::eInstanceId));
++      }
++
++      for (auto tmp : { &m_corner, &m_primitive, &m_instance, &m_gsInstance, &m_vertexId,
++                        &m_primitiveValid, &m_stripStart, &m_targetCorner, &m_targetPrimitive, &m_stripBase,
++                        &m_stripPos, &m_stripFirst, &m_stripWanted, &m_found })
++        *tmp = declareTmp();
++    }
++
++
++    // Copies an instruction and translates its operands. Operands which
++    // refer to instructions further down are resolved later.
++    ir::SsaDef copyOp(Source& src, const ir::Op& op) {
++      ir::Op newOp(op);
++      newOp.setSsaDef(ir::SsaDef());
++
++      bool needsFixup = false;
++
++      for (uint32_t i = 0u; i < op.getFirstLiteralOperandIndex(); i++) {
++        auto oldDef = ir::SsaDef(op.getOperand(i));
++
++        if (oldDef) {
++          auto newDef = src.lookup(oldDef);
++          newOp.setOperand(i, newDef);
++          needsFixup |= !newDef;
++        }
++      }
++
++      auto def = emit(std::move(newOp));
++      src.set(op.getDef(), def);
++
++      if (needsFixup)
++        src.fixups.push_back(op.getDef());
++
++      return def;
++    }
++
++
++    void importDeclarations(Source& src, bool isGs) {
++      m_insert = m_mainFn;
++
++      auto [a, e] = src.code.getDeclarations();
++
++      for (auto iter = a; iter != e; iter++) {
++        const auto& op = *iter;
++
++        switch (op.getOpCode()) {
++          case ir::OpCode::eEntryPoint:
++            src.mainFn = ir::SsaDef(op.getOperand(0u));
++            src.set(op.getDef(), m_entry);
++            break;
++
++          case ir::OpCode::eSetGsInstances:
++          case ir::OpCode::eSetGsInputPrimitive:
++          case ir::OpCode::eSetGsOutputVertices:
++          case ir::OpCode::eSetGsOutputPrimitive:
++          case ir::OpCode::eDclXfb:
++            break;
++
++          case ir::OpCode::eSetFpMode: {
++            // Both shaders set the same modes unless they use different types
++            if (m_fpModes.insert({ uint32_t(op.getType().getBaseType(0u).getBaseType()), 0u }).second)
++              copyOp(src, op);
++          } break;
++
++          case ir::OpCode::eDclInput:
++          case ir::OpCode::eDclInputBuiltIn: {
++            if (!isGs)
++              handleVsInput(op);
++          } break;
++
++          case ir::OpCode::eDclOutput:
++          case ir::OpCode::eDclOutputBuiltIn: {
++            if (isGs)
++              handleGsOutput(src, op);
++            else
++              handleVsOutput(op);
++          } break;
++
++          case ir::OpCode::eDclSampler:
++          case ir::OpCode::eDclCbv:
++          case ir::OpCode::eDclSrv:
++          case ir::OpCode::eDclUav: {
++            auto def = copyOp(src, op);
++
++            if (isGs) {
++              // Keep the resources of both shaders apart
++              ir::Op newOp = b.getOp(def);
++              uint32_t index = newOp.getFirstLiteralOperandIndex() + 1u;
++              newOp.setOperand(index, uint32_t(newOp.getOperand(index)) + DxvkGsEmulationConverter::GsRegisterOffset);
++              b.rewriteOp(def, std::move(newOp));
++            }
++          } break;
++
++          case ir::OpCode::eSemantic:
++          case ir::OpCode::eDebugName:
++          case ir::OpCode::eDebugMemberName: {
++            // Drop names of anything that has not been declared
++            if (src.lookup(ir::SsaDef(op.getOperand(0u))))
++              copyOp(src, op);
++          } break;
++
++          case ir::OpCode::eDclPushData:
++          case ir::OpCode::eDclSpecConstant:
++          case ir::OpCode::eDclInputTarget:
++          case ir::OpCode::eDclLds:
++            throw DxvkError("Geometry shader emulation: Unsupported declaration");
++
++          default:
++            copyOp(src, op);
++        }
++      }
++
++      if (!isGs) {
++        // Vertex shader outputs are only known now
++        auto type = ir::Type(ir::ScalarType::eU32)
++          .addArrayDimension(std::max<uint32_t>(m_vsOutSlots.size(), 1u))
++          .addArrayDimension(m_info.inputVertices);
++
++        m_vsOutArray = b.add(ir::Op::DclScratch(type, m_entry));
++        b.add(ir::Op::DebugName(m_vsOutArray, "vertices"));
++      }
++    }
++
++
++    void handleVsInput(const ir::Op& op) {
++      uint32_t count = getComponentCount(op, false);
++
++      for (uint32_t i = 0u; i < count; i++) {
++        auto key = makeKey(op, i);
++
++        if (op.getOpCode() == ir::OpCode::eDclInputBuiltIn) {
++          switch (getBuiltIn(op)) {
++            case ir::BuiltIn::eVertexId:
++              m_vsInTmps.insert({ key, m_vertexId });
++              break;
++
++            case ir::BuiltIn::eInstanceId:
++              m_vsInTmps.insert({ key, m_instance });
++              break;
++
++            default:
++              throw DxvkError("Geometry shader emulation: Unsupported vertex shader input");
++          }
++        } else if (m_vsInTmps.find(key) == m_vsInTmps.end()) {
++          m_vsInTmps.insert({ key, declareTmp() });
++
++          uint32_t location = key >> 8;
++          uint32_t component = key & 0xffu;
++
++          VsInput* input = nullptr;
++
++          for (auto& e : m_vsInputs) {
++            if (e.location == location)
++              input = &e;
++          }
++
++          if (!input) {
++            input = &m_vsInputs.emplace_back();
++            input->location = location;
++          }
++
++          input->componentMask |= 1u << component;
++          m_info.attributeMask |= 1u << location;
++        }
++      }
++    }
++
++
++    void handleVsOutput(const ir::Op& op) {
++      uint32_t count = getComponentCount(op, false);
++
++      for (uint32_t i = 0u; i < count; i++)
++        m_vsOutSlots.insert({ makeKey(op, i), uint32_t(m_vsOutSlots.size()) });
++    }
++
++
++    void handleGsOutput(Source& src, const ir::Op& op) {
++      uint32_t first = op.getFirstLiteralOperandIndex();
++      bool isBuiltIn = op.getOpCode() == ir::OpCode::eDclOutputBuiltIn;
++      uint32_t streamIndex = first + (isBuiltIn ? 1u : 2u);
++
++      if (!m_isCompute && int32_t(getStream(op)) != m_stream)
++        return;
++
++      GsOutput output;
++      output.type = op.getType();
++      output.key = makeOutputKey(op, 0u);
++      output.components = getComponentCount(op, false);
++      output.isScalar = op.getType().isScalarType();
++
++      for (uint32_t i = 0u; i < output.components; i++) {
++        auto key = makeOutputKey(op, i);
++
++        if (m_gsOutTmps.insert({ key, ir::SsaDef() }).second) {
++          m_gsOutTmps[key] = declareTmp();
++          m_gsOutSlots.insert({ key, uint32_t(m_gsOutSlots.size()) });
++        }
++      }
++
++      if (m_isCompute) {
++        m_gsOutputs.push_back(output);
++        return;
++      }
++
++      if (isBuiltIn && getBuiltIn(op) == ir::BuiltIn::ePrimitiveId) {
++        output.dcl = b.add(ir::Op::DclOutput(op.getType(), m_entry, DxvkGsEmulationPrimitiveIdLocation, 0u));
++        src.set(op.getDef(), output.dcl);
++
++        m_gsOutputs.push_back(output);
++        return;
++      }
++
++      auto newOp = ir::Op(op.getOpCode(), op.getType())
++        .setFlags(op.getFlags())
++        .addOperand(m_entry);
++
++      for (uint32_t i = first; i < streamIndex; i++)
++        newOp.addOperand(op.getOperand(i));
++
++      output.dcl = b.add(std::move(newOp));
++      src.set(op.getDef(), output.dcl);
++
++      m_gsOutputs.push_back(output);
++    }
++
++
++    void declareCapturedOutputs() {
++      auto type = ir::Type(ir::ScalarType::eU32)
++        .addArrayDimension(std::max<uint32_t>(m_gsOutSlots.size(), 1u));
++
++      m_gsOutArray = b.add(ir::Op::DclScratch(type, m_entry));
++      b.add(ir::Op::DebugName(m_gsOutArray, "result"));
++    }
++
++
++    // Splits the address of an I/O access into vertex and component index
++    std::pair<ir::SsaDef, ir::SsaDef> resolveAddress(const ir::Type& dclType, ir::SsaDef address, bool isPerVertexArray) {
++      ir::SsaDef vertex = { };
++      ir::SsaDef component = { };
++
++      bool hasComponent = !dclType.getSubType(0u).isVoidType() && (dclType.isArrayType()
++        ? dclType.getArrayDimensions() > (isPerVertexArray ? 1u : 0u) || dclType.getBaseType(0u).isVector()
++        : dclType.isVectorType());
++
++      if (!address) {
++        if (hasComponent || isPerVertexArray)
++          throw DxvkError("Geometry shader emulation: Unsupported I/O access");
++
++        return std::make_pair(vertex, component);
++      }
++
++      uint32_t operands = b.getOp(address).getType().getBaseType(0u).getVectorSize();
++
++      if (operands != uint32_t(hasComponent) + uint32_t(isPerVertexArray))
++        throw DxvkError("Geometry shader emulation: Unsupported I/O access");
++
++      if (operands == 1u) {
++        (isPerVertexArray ? vertex : component) = address;
++      } else {
++        vertex = extractIndex(address, 0u);
++        component = extractIndex(address, 1u);
++      }
++
++      return std::make_pair(vertex, component);
++    }
++
++
++    ir::SsaDef extractIndex(ir::SsaDef address, uint32_t index) {
++      const auto& op = b.getOp(address);
++
++      if (op.isConstant())
++        return u32(uint32_t(op.getOperand(index)));
++
++      if (op.getOpCode() == ir::OpCode::eCompositeConstruct)
++        return toBits(ir::SsaDef(op.getOperand(index)));
++
++      return emit(ir::Op::CompositeExtract(ir::ScalarType::eU32, address, u32(index)));
++    }
++
++
++    uint32_t constantComponent(ir::SsaDef component) {
++      if (!component)
++        return 0u;
++
++      const auto& op = b.getOp(component);
++
++      if (!op.isConstant())
++        throw DxvkError("Geometry shader emulation: Dynamic component index");
++
++      return uint32_t(op.getOperand(0u));
++    }
++
++
++    void importCode(Source& src, bool isGs) {
++      m_insert = m_mainFn;
++
++      auto [a, e] = src.code.getCode();
++
++      for (auto iter = a; iter != e; iter++) {
++        const auto& op = *iter;
++
++        switch (op.getOpCode()) {
++          case ir::OpCode::eInputLoad: {
++            src.set(op.getDef(), isGs ? emitGsInputLoad(src, op) : emitVsInputLoad(src, op));
++          } break;
++
++          case ir::OpCode::eOutputStore: {
++            if (isGs)
++              emitGsOutputStore(src, op);
++            else
++              emitVsOutputStore(src, op);
++          } break;
++
++          case ir::OpCode::eOutputLoad:
++            throw DxvkError("Geometry shader emulation: Unsupported output load");
++
++          case ir::OpCode::eEmitVertex: {
++            uint32_t stream = uint32_t(op.getOperand(0u));
++
++            if (m_isCompute)
++              emitXfbVertex(stream);
++            else if (int32_t(stream) == m_stream)
++              emitVertex();
++          } break;
++
++          case ir::OpCode::eEmitPrimitive: {
++            uint32_t stream = uint32_t(op.getOperand(0u));
++
++            if (m_isCompute)
++              emitXfbPrimitive(stream);
++            else if (int32_t(stream) == m_stream)
++              emitPrimitive();
++          } break;
++
++          default:
++            copyOp(src, op);
++        }
++      }
++
++      for (auto def : src.fixups) {
++        const auto& oldOp = src.code.getOp(def);
++        ir::Op newOp = b.getOp(src.lookup(def));
++
++        for (uint32_t i = 0u; i < oldOp.getFirstLiteralOperandIndex(); i++) {
++          auto oldDef = ir::SsaDef(oldOp.getOperand(i));
++
++          if (oldDef) {
++            auto newDef = src.lookup(oldDef);
++
++            if (!newDef)
++              throw DxvkError("Geometry shader emulation: Unresolved operand");
++
++            newOp.setOperand(i, newDef);
++          }
++        }
++
++        b.rewriteOp(src.lookup(def), std::move(newOp));
++      }
++    }
++
++
++    ir::SsaDef translate(Source& src, const ir::Op& op, uint32_t index) {
++      auto oldDef = ir::SsaDef(op.getOperand(index));
++
++      if (!oldDef)
++        return oldDef;
++
++      auto newDef = src.lookup(oldDef);
++
++      if (!newDef)
++        throw DxvkError("Geometry shader emulation: Unresolved operand");
++
++      return newDef;
++    }
++
++
++    ir::SsaDef emitVsInputLoad(Source& src, const ir::Op& op) {
++      const auto& dcl = src.code.getOpForOperand(op, 0u);
++      auto [vertex, component] = resolveAddress(dcl.getType(), translate(src, op, 1u), false);
++
++      auto tmp = m_vsInTmps.find(makeKey(dcl, constantComponent(component)));
++
++      if (tmp == m_vsInTmps.end())
++        throw DxvkError("Geometry shader emulation: Unknown vertex shader input");
++
++      return fromBits(op.getType(), load(tmp->second));
++    }
++
++
++    void emitVsOutputStore(Source& src, const ir::Op& op) {
++      const auto& dcl = src.code.getOpForOperand(op, 0u);
++      auto [vertex, component] = resolveAddress(dcl.getType(), translate(src, op, 1u), false);
++
++      auto slot = m_vsOutSlots.at(makeKey(dcl, constantComponent(component)));
++      auto address = emit(ir::Op::CompositeConstruct(
++        ir::Type(ir::ScalarType::eU32, 2u), load(m_corner), u32(slot)));
++
++      emit(ir::Op::ScratchStore(m_vsOutArray, address, toBits(translate(src, op, 2u))));
++    }
++
++
++    ir::SsaDef emitGsInputLoad(Source& src, const ir::Op& op) {
++      const auto& dcl = src.code.getOpForOperand(op, 0u);
++
++      if (dcl.getOpCode() == ir::OpCode::eDclInputBuiltIn) {
++        switch (getBuiltIn(dcl)) {
++          case ir::BuiltIn::eGsVertexCountIn:
++            return u32(m_info.inputVertices);
++
++          case ir::BuiltIn::eGsInstanceId:
++            return fromBits(op.getType(), load(m_gsInstance));
++
++          case ir::BuiltIn::ePrimitiveId:
++            return fromBits(op.getType(), load(m_primitive));
++
++          default:
++            break;
++        }
++      }
++
++      auto [vertex, component] = resolveAddress(dcl.getType(), translate(src, op, 1u), true);
++      auto slot = m_vsOutSlots.find(makeKey(dcl, constantComponent(component)));
++
++      // The vertex shader may not write everything the geometry shader reads
++      if (slot == m_vsOutSlots.end())
++        return fromBits(op.getType(), u32(0u));
++
++      vertex = toBits(vertex);
++
++      if (!b.getOp(vertex).isConstant()) {
++        vertex = emit(ir::Op::UMin(ir::ScalarType::eU32, vertex, u32(m_info.inputVertices - 1u)));
++      } else if (uint32_t(b.getOp(vertex).getOperand(0u)) >= m_info.inputVertices) {
++        return fromBits(op.getType(), u32(0u));
++      }
++
++      auto address = emit(ir::Op::CompositeConstruct(
++        ir::Type(ir::ScalarType::eU32, 2u), vertex, u32(slot->second)));
++
++      return fromBits(op.getType(), emit(ir::Op::ScratchLoad(
++        ir::ScalarType::eU32, m_vsOutArray, address)));
++    }
++
++
++    void emitGsOutputStore(Source& src, const ir::Op& op) {
++      const auto& dcl = src.code.getOpForOperand(op, 0u);
++      auto [vertex, component] = resolveAddress(dcl.getType(), translate(src, op, 1u), false);
++
++      auto tmp = m_gsOutTmps.find(makeOutputKey(dcl, constantComponent(component)));
++
++      // Goes to a stream that is not rasterized
++      if (tmp == m_gsOutTmps.end())
++        return;
++
++      store(tmp->second, toBits(translate(src, op, 2u)));
++    }
++
++
++    // Layer and viewport index are taken from the first vertex of a primitive
++    static bool isPerPrimitive(uint32_t key) {
++      uint32_t variable = (key & 0xfffffu) >> 8;
++
++      return variable == (0x100u | uint32_t(ir::BuiltIn::eLayerIndex))
++          || variable == (0x100u | uint32_t(ir::BuiltIn::eViewportIndex));
++    }
++
++
++    // Finds the vertices of the requested primitive in the current strip. If
++    // the primitive number is less than zero, the primitive has been found.
++    void updateStrip() {
++      const auto type = ir::ScalarType::eU32;
++
++      auto first = emit(ir::Op::ISub(type, load(m_targetPrimitive), load(m_stripBase)));
++      auto corner = load(m_targetCorner);
++
++      if (m_info.outputVertices == 3u) {
++        // Odd triangles of a strip have the opposite winding order. Keep
++        // the first vertex in place since it provides flat attributes.
++        auto isOdd = emit(ir::Op::INe(ir::ScalarType::eBool,
++          emit(ir::Op::IAnd(type, first, u32(1u))), u32(0u)));
++        auto swap = emit(ir::Op::BAnd(ir::ScalarType::eBool, isOdd,
++          emit(ir::Op::INe(ir::ScalarType::eBool, corner, u32(0u)))));
++
++        corner = emit(ir::Op::Select(type, swap,
++          emit(ir::Op::ISub(type, u32(3u), corner)), corner));
++      }
++
++      store(m_stripFirst, first);
++      store(m_stripWanted, emit(ir::Op::IAdd(type, first, corner)));
++    }
++
++
++    void captureOutputs(ir::SsaDef pos, ir::SsaDef wanted, ir::SsaDef pending, bool perPrimitive) {
++      bool any = false;
++
++      for (const auto& e : m_gsOutTmps)
++        any |= isPerPrimitive(e.first) == perPrimitive;
++
++      if (!any)
++        return;
++
++      auto cond = emit(ir::Op::BAnd(ir::ScalarType::eBool, pending,
++        emit(ir::Op::IEq(ir::ScalarType::eBool, pos, load(wanted)))));
++
++      auto ifDef = emit(ir::Op::ScopedIf(ir::SsaDef(), cond));
++
++      for (const auto& e : m_gsOutTmps) {
++        if (isPerPrimitive(e.first) == perPrimitive)
++          emit(ir::Op::ScratchStore(m_gsOutArray, u32(m_gsOutSlots.at(e.first)), load(e.second)));
++      }
++
++      auto endDef = emit(ir::Op::ScopedEndIf(ifDef));
++      b.rewriteOp(ifDef, ir::Op::ScopedIf(endDef, cond));
++    }
++
++
++    void emitVertex() {
++      const auto type = ir::ScalarType::eU32;
++
++      auto pos = load(m_stripPos);
++      auto pending = emit(ir::Op::IEq(ir::ScalarType::eBool, load(m_found), u32(0u)));
++
++      captureOutputs(pos, m_stripWanted, pending, false);
++      captureOutputs(pos, m_stripFirst, pending, true);
++
++      auto isLast = emit(ir::Op::IEq(ir::ScalarType::eBool, pos,
++        emit(ir::Op::IAdd(type, load(m_stripFirst), u32(m_info.outputVertices - 1u)))));
++
++      store(m_found, emit(ir::Op::Select(type,
++        emit(ir::Op::BAnd(ir::ScalarType::eBool, pending, isLast)), u32(1u), load(m_found))));
++      store(m_stripPos, emit(ir::Op::IAdd(type, pos, u32(1u))));
++    }
++
++
++    void emitPrimitive() {
++      const auto type = ir::ScalarType::eU32;
++
++      auto pos = load(m_stripPos);
++      auto rest = u32(m_info.outputVertices - 1u);
++
++      auto count = emit(ir::Op::Select(type,
++        emit(ir::Op::UGe(ir::ScalarType::eBool, pos, rest)),
++        emit(ir::Op::ISub(type, pos, rest)), u32(0u)));
++
++      store(m_stripBase, emit(ir::Op::IAdd(type, load(m_stripBase), count)));
++      store(m_stripPos, u32(0u));
++      updateStrip();
++    }
++
++
++    template<typename Proc>
++    void emitIf(ir::SsaDef cond, const Proc& proc) {
++      auto ifDef = emit(ir::Op::ScopedIf(ir::SsaDef(), cond));
++      proc();
++      auto endDef = emit(ir::Op::ScopedEndIf(ifDef));
++      b.rewriteOp(ifDef, ir::Op::ScopedIf(endDef, cond));
++    }
++
++
++    // Matches stream output declarations with geometry shader outputs
++    void setupStreamOutput() {
++      struct Output {
++        std::string name;
++        uint32_t    index = 0u;
++        uint32_t    stream = 0u;
++        uint32_t    key = 0u;
++        uint32_t    components = 0u;
++      };
++
++      std::vector<Output> outputs;
++
++      auto [a, e] = m_gs.code.getDeclarations();
++
++      for (auto iter = a; iter != e; iter++) {
++        if (iter->getOpCode() != ir::OpCode::eSemantic)
++          continue;
++
++        const auto& dcl = m_gs.code.getOpForOperand(*iter, 0u);
++
++        if (dcl.getOpCode() != ir::OpCode::eDclOutput
++         && dcl.getOpCode() != ir::OpCode::eDclOutputBuiltIn)
++          continue;
++
++        auto& output = outputs.emplace_back();
++        output.name = iter->getLiteralString(iter->getFirstLiteralOperandIndex() + 1u);
++        output.index = uint32_t(iter->getOperand(iter->getFirstLiteralOperandIndex()));
++        output.stream = getStream(dcl);
++        output.key = makeOutputKey(dcl, 0u);
++        output.components = getComponentCount(dcl, false);
++      }
++
++      for (const auto& entry : m_gsInfo.xfbEntries) {
++        // One semantic may consist of multiple variables with different types
++        uint32_t first = ~0u;
++
++        for (const auto& output : outputs) {
++          if (matchesXfbEntry(output, entry))
++            first = std::min(first, output.key);
++        }
++
++        uint32_t offset = entry.offset;
++
++        for (uint32_t i = 0u; i < 4u; i++) {
++          if (!(entry.componentMask & (1u << i)))
++            continue;
++
++          for (const auto& output : outputs) {
++            if (matchesXfbEntry(output, entry) && first + i >= output.key && first + i < output.key + output.components)
++              addXfbOutput(entry, first + i, offset);
++          }
++
++          offset += sizeof(uint32_t);
++        }
++      }
++
++      m_info.streamCount = m_xfbStreams.size();
++
++      uint32_t slots = 0u;
++
++      for (size_t i = 0u; i < m_xfbStreams.size(); i++) {
++        auto& stream = m_xfbStreams[i];
++        stream.stripPos = declareTmp();
++        stream.count = declareTmp();
++        stream.first = declareTmp();
++        stream.limit = declareTmp();
++
++        for (auto& output : stream.outputs) {
++          output.slot = slots++;
++          m_info.bufferStreams.at(output.buffer) = i;
++        }
++
++        m_info.streams.at(i) = stream.stream;
++      }
++
++      auto type = ir::Type(ir::ScalarType::eU32)
++        .addArrayDimension(std::max(slots, 1u))
++        .addArrayDimension(m_info.outputVertices);
++
++      m_xfbArray = b.add(ir::Op::DclScratch(type, m_entry));
++      b.add(ir::Op::DebugName(m_xfbArray, "strip"));
++
++      countFixedPrimitives();
++    }
++
++
++    template<typename T>
++    static bool matchesXfbEntry(const T& output, const ir::IoXfbInfo& entry) {
++      return output.stream == entry.stream
++          && output.index == entry.semanticIndex
++          && dxbc_spv::util::compareCaseInsensitive(output.name.c_str(), entry.semanticName.c_str());
++    }
++
++
++    void addXfbOutput(const ir::IoXfbInfo& entry, uint32_t key, uint32_t offset) {
++      XfbStream* stream = nullptr;
++
++      for (auto& e : m_xfbStreams) {
++        if (e.stream == entry.stream)
++          stream = &e;
++      }
++
++      if (!stream) {
++        stream = &m_xfbStreams.emplace_back();
++        stream->stream = entry.stream;
++      }
++
++      auto& output = stream->outputs.emplace_back();
++      output.key = key;
++      output.buffer = entry.buffer;
++      output.offset = offset;
++
++      m_info.bufferStrides.at(entry.buffer) = entry.stride;
++    }
++
++
++    // Without any control flow, the number of primitives is known
++    void countFixedPrimitives() {
++      std::array<uint32_t, MaxNumXfbStreams> pos = { };
++      std::array<uint32_t, MaxNumXfbStreams> count = { };
++
++      uint32_t functions = 0u;
++
++      auto [a, e] = m_gs.code.getCode();
++
++      for (auto iter = a; iter != e; iter++) {
++        switch (iter->getOpCode()) {
++          case ir::OpCode::eFunction:
++            if (functions++)
++              return;
++            break;
++
++          case ir::OpCode::eFunctionCall:
++          case ir::OpCode::eScopedIf:
++          case ir::OpCode::eScopedLoop:
++          case ir::OpCode::eScopedSwitch:
++          case ir::OpCode::eLabel:
++            return;
++
++          case ir::OpCode::eEmitVertex: {
++            uint32_t stream = uint32_t(iter->getOperand(0u));
++
++            if (++pos.at(stream) >= m_info.outputVertices)
++              count.at(stream) += 1u;
++          } break;
++
++          case ir::OpCode::eEmitPrimitive:
++            pos.at(uint32_t(iter->getOperand(0u))) = 0u;
++            break;
++
++          default:
++            break;
++        }
++      }
++
++      m_info.hasFixedPrimitives = true;
++
++      for (uint32_t i = 0u; i < m_info.streamCount; i++)
++        m_info.fixedPrimitives.at(i) = count.at(m_info.streams.at(i));
++    }
++
++
++    XfbStream* findXfbStream(uint32_t stream) {
++      for (auto& e : m_xfbStreams) {
++        if (e.stream == stream)
++          return &e;
++      }
++
++      return nullptr;
++    }
++
++
++    // Pointer to the stream output data as an array of the given type
++    ir::SsaDef xfbPointer(ir::ScalarType type) {
++      auto size = type == ir::ScalarType::eU64 ? 8u : 4u;
++
++      return emit(ir::Op::Pointer(ir::Type(type).addArrayDimension(sizeof(DxvkGsEmulationXfbData) / size),
++        emit(ir::Op::PushDataLoad(ir::ScalarType::eU64, m_xfbAddress, ir::SsaDef())), ir::UavFlag::eReadOnly));
++    }
++
++
++    ir::SsaDef xfbDword(size_t byteOffset) {
++      return loadMemory(ir::ScalarType::eU32, xfbPointer(ir::ScalarType::eU32), u32(byteOffset / 4u));
++    }
++
++
++    ir::SsaDef xfbQword(size_t byteOffset) {
++      return loadMemory(ir::ScalarType::eU64, xfbPointer(ir::ScalarType::eU64), u32(byteOffset / 8u));
++    }
++
++
++    ir::SsaDef bufferPointer(ir::SsaDef address, ir::UavFlags flags) {
++      return emit(ir::Op::Pointer(ir::Type(ir::ScalarType::eU32).addArrayDimension(0u), address, flags));
++    }
++
++
++    void emitXfbVertex(uint32_t streamIndex) {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++
++      auto stream = findXfbStream(streamIndex);
++
++      if (!stream)
++        return;
++
++      // Keep as many vertices as there are in a primitive
++      auto size = u32(m_info.outputVertices);
++      auto pos = load(stream->stripPos);
++      auto row = emit(ir::Op::UMod(type, pos, size));
++
++      auto address = [&] (ir::SsaDef rowIndex, uint32_t slot) {
++        return emit(ir::Op::CompositeConstruct(ir::Type(type, 2u), rowIndex, u32(slot)));
++      };
++
++      for (const auto& output : stream->outputs)
++        emit(ir::Op::ScratchStore(m_xfbArray, address(row, output.slot), load(m_gsOutTmps.at(output.key))));
++
++      auto rest = u32(m_info.outputVertices - 1u);
++
++      emitIf(emit(ir::Op::UGe(boolean, pos, rest)), [&] {
++        auto count = load(stream->count);
++        auto primitive = emit(ir::Op::IAdd(type, load(stream->first), count));
++
++        store(stream->count, emit(ir::Op::IAdd(type, count, u32(1u))));
++
++        emitIf(emit(ir::Op::ULt(boolean, primitive, load(stream->limit))), [&] {
++          auto first = emit(ir::Op::ISub(type, pos, rest));
++          auto isOdd = emit(ir::Op::INe(boolean, emit(ir::Op::IAnd(type, first, u32(1u))), u32(0u)));
++          auto firstVertex = emit(ir::Op::IMul(type, primitive, size));
++
++          for (uint32_t i = 0u; i < MaxNumXfbBuffers; i++) {
++            bool isUsed = false;
++
++            for (const auto& output : stream->outputs)
++              isUsed |= output.buffer == i;
++
++            if (!isUsed)
++              continue;
++
++            size_t base = offsetof(DxvkGsEmulationXfbData, buffers) + i * sizeof(DxvkGsEmulationXfbBuffer);
++
++            emitIf(emit(ir::Op::INe(boolean, xfbDword(base + offsetof(DxvkGsEmulationXfbBuffer, size)), u32(0u))), [&] {
++              auto pointer = bufferPointer(xfbQword(base + offsetof(DxvkGsEmulationXfbBuffer, address)), ir::UavFlag::eWriteOnly);
++              auto offset = xfbDword(base + offsetof(DxvkGsEmulationXfbBuffer, offset));
++              auto stride = xfbDword(base + offsetof(DxvkGsEmulationXfbBuffer, stride));
++
++              for (uint32_t c = 0u; c < m_info.outputVertices; c++) {
++                // Odd triangles of a strip have the opposite winding order
++                auto corner = u32(c);
++
++                if (m_info.outputVertices == 3u && c)
++                  corner = emit(ir::Op::Select(type, isOdd, u32(3u - c), corner));
++
++                auto cornerRow = emit(ir::Op::UMod(type, emit(ir::Op::IAdd(type, first, corner)), size));
++                auto vertexOffset = emit(ir::Op::IAdd(type, offset, emit(ir::Op::IMul(type,
++                  emit(ir::Op::IAdd(type, firstVertex, u32(c))), stride))));
++
++                for (const auto& output : stream->outputs) {
++                  if (output.buffer != i)
++                    continue;
++
++                  auto value = emit(ir::Op::ScratchLoad(type, m_xfbArray, address(cornerRow, output.slot)));
++                  auto index = emit(ir::Op::UShr(type, emit(ir::Op::IAdd(type, vertexOffset, u32(output.offset))), u32(2u)));
++                  emit(ir::Op::MemoryStore(pointer, index, value, sizeof(uint32_t)));
++                }
++              }
++            });
++          }
++        });
++      });
++
++      store(stream->stripPos, emit(ir::Op::IAdd(type, pos, u32(1u))));
++    }
++
++
++    void emitXfbPrimitive(uint32_t streamIndex) {
++      if (auto stream = findXfbStream(streamIndex))
++        store(stream->stripPos, u32(0u));
++    }
++
++
++    // Computes the number of an input vertex within the draw
++    ir::SsaDef emitVertexNumber(ir::SsaDef p, ir::SsaDef i, ir::SsaDef isStrip, ir::SsaDef primitiveCount) {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++
++      auto list = emit(ir::Op::IAdd(type, emit(ir::Op::IMul(type, p, u32(m_info.inputVertices))), i));
++
++      if (m_info.inputVertices == 1u)
++        return m_isCompute ? emitPointNumber(p, isStrip) : list;
++
++      ir::SsaDef strip = { };
++
++      auto isOdd = emit(ir::Op::INe(boolean, emit(ir::Op::IAnd(type,
++        emit(ir::Op::ISub(type, p, load(m_stripStart))), u32(1u))), u32(0u)));
++
++      if (m_info.inputVertices == 3u) {
++        auto swap = emit(ir::Op::BAnd(boolean, isOdd, emit(ir::Op::INe(boolean, i, u32(0u)))));
++        strip = emit(ir::Op::IAdd(type, p, emit(ir::Op::Select(type,
++          swap, emit(ir::Op::ISub(type, u32(3u), i)), i))));
++      } else if (m_info.inputVertices == 6u) {
++        // Every other vertex is an adjacent one. The triangles before and
++        // after share an edge, so their vertices are adjacent there.
++        auto base = emit(ir::Op::IMul(type, p, u32(2u)));
++        auto isFirst = emit(ir::Op::IEq(boolean, p, u32(0u)));
++        auto isLast = emit(ir::Op::UGe(boolean, emit(ir::Op::IAdd(type, p, u32(1u))), primitiveCount));
++
++        auto prev = emit(ir::Op::Select(type, isFirst, u32(1u),
++          emit(ir::Op::ISub(type, base, u32(2u)))));
++        auto next = emit(ir::Op::IAdd(type, base,
++          emit(ir::Op::Select(type, isLast, u32(5u), u32(6u)))));
++        auto b2 = emit(ir::Op::IAdd(type, base, u32(2u)));
++        auto b3 = emit(ir::Op::IAdd(type, base, u32(3u)));
++        auto b4 = emit(ir::Op::IAdd(type, base, u32(4u)));
++
++        std::array<std::pair<ir::SsaDef, ir::SsaDef>, 6u> order = {{
++          { base, base }, { prev, b3   }, { b2, b4 },
++          { next, next }, { b4,   b2   }, { b3, prev },
++        }};
++
++        strip = base;
++
++        for (uint32_t n = 1u; n < order.size(); n++) {
++          strip = emit(ir::Op::Select(type, emit(ir::Op::IEq(boolean, i, u32(n))),
++            emit(ir::Op::Select(type, isOdd, order[n].second, order[n].first)), strip));
++        }
++      } else {
++        strip = emit(ir::Op::IAdd(type, p, i));
++      }
++
++      return emit(ir::Op::Select(type, isStrip, strip, list));
++    }
++
++
++    // Stream output without a geometry shader writes all vertices of a
++    // primitive, but treats these as individual points.
++    ir::SsaDef emitPointNumber(ir::SsaDef p, ir::SsaDef isStrip) {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++
++      auto size = xfbDword(offsetof(DxvkGsEmulationXfbData, pointsPerPrimitive));
++      auto primitive = emit(ir::Op::UDiv(type, p, size));
++      auto corner = emit(ir::Op::UMod(type, p, size));
++
++      auto swap = emit(ir::Op::INe(boolean, emit(ir::Op::IAnd(type,
++        emit(ir::Op::ISub(type, primitive, load(m_stripStart))), u32(1u))), u32(0u)));
++      swap = emit(ir::Op::BAnd(boolean, swap, emit(ir::Op::IEq(boolean, size, u32(3u)))));
++      swap = emit(ir::Op::BAnd(boolean, swap, emit(ir::Op::INe(boolean, corner, u32(0u)))));
++
++      auto strip = emit(ir::Op::IAdd(type, primitive, emit(ir::Op::Select(type, swap,
++        emit(ir::Op::ISub(type, u32(3u), corner)), corner))));
++
++      return emit(ir::Op::Select(type, isStrip, strip, p));
++    }
++
++
++    ir::SsaDef loadMemory(const ir::Type& type, ir::SsaDef pointer, ir::SsaDef index) {
++      return emit(ir::Op::MemoryLoad(type, pointer, index, type.byteSize()));
++    }
++
++
++    ir::SsaDef drawDword(size_t byteOffset) {
++      return loadMemory(ir::ScalarType::eU32, drawPointer(ir::ScalarType::eU32), u32(byteOffset / 4u));
++    }
++
++
++    ir::SsaDef drawQword(size_t byteOffset) {
++      return loadMemory(ir::ScalarType::eU64, drawPointer(ir::ScalarType::eU64), u32(byteOffset / 8u));
++    }
++
++
++    // Pointer to the draw data as an array of the given type
++    ir::SsaDef drawPointer(ir::ScalarType type) {
++      auto size = type == ir::ScalarType::eU64 ? 8u : 4u;
++
++      return emit(ir::Op::Pointer(ir::Type(type).addArrayDimension(sizeof(DxvkGsEmulationData) / size),
++        emit(ir::Op::PushDataLoad(ir::ScalarType::eU64, m_dataAddress, ir::SsaDef())), ir::UavFlag::eReadOnly));
++    }
++
++
++    // Loads the index of a vertex, and checks whether it starts a new strip.
++    // Draws without an index buffer set the limit to zero, so that they read
++    // the first dword of the buffer.
++    std::pair<ir::SsaDef, ir::SsaDef> loadIndex(ir::SsaDef number) {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++
++      auto first = drawDword(offsetof(DxvkGsEmulationData, firstIndex));
++      auto position = emit(ir::Op::IAdd(type, first, number));
++
++      auto indexType = drawDword(offsetof(DxvkGsEmulationData, indexType));
++      auto isIndexed = emit(ir::Op::INe(boolean, indexType, u32(0u)));
++      auto isShort = emit(ir::Op::IEq(boolean, indexType, u32(1u)));
++      auto isInBounds = emit(ir::Op::ULt(boolean, position, drawDword(offsetof(DxvkGsEmulationData, indexLimit))));
++
++      auto element = emit(ir::Op::IAdd(type, position, drawDword(offsetof(DxvkGsEmulationData, indexBias))));
++      auto indexDword = emit(ir::Op::Select(type, isInBounds,
++        emit(ir::Op::Select(type, isShort, emit(ir::Op::UShr(type, element, u32(1u))), element)), u32(0u)));
++
++      auto index = loadMemory(type, bufferPointer(
++        drawQword(offsetof(DxvkGsEmulationData, indexAddress)), ir::UavFlag::eReadOnly), indexDword);
++
++      index = emit(ir::Op::Select(type, isShort,
++        emit(ir::Op::UBitExtract(type, index,
++          emit(ir::Op::IShl(type, emit(ir::Op::IAnd(type, element, u32(1u))), u32(4u))), u32(16u))), index));
++      index = emit(ir::Op::Select(type, isInBounds, index, u32(0u)));
++
++      auto isRestart = emit(ir::Op::IEq(boolean, index,
++        emit(ir::Op::Select(type, isShort, u32(0xffffu), u32(0xffffffffu)))));
++      isRestart = emit(ir::Op::BAnd(boolean, isRestart, emit(ir::Op::BAnd(boolean, isIndexed,
++        emit(ir::Op::INe(boolean, drawDword(offsetof(DxvkGsEmulationData, primitiveRestart)), u32(0u)))))));
++
++      return std::make_pair(index, isRestart);
++    }
++
++
++    // Finds out whether the primitive contains the restart index, in which
++    // case it does not exist, and where the current strip starts. The latter
++    // matters because the winding order of its triangles alternates.
++    void emitPrimitiveRestart() {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++
++      store(m_primitiveValid, u32(1u));
++      store(m_stripStart, u32(0u));
++
++      bool isPoint = m_isCompute && m_info.inputVertices == 1u;
++
++      if (m_info.inputVertices != 3u && !isPoint)
++        return;
++
++      auto hasRestart = emit(ir::Op::INe(boolean, drawDword(offsetof(DxvkGsEmulationData, primitiveRestart)), u32(0u)));
++
++      emitIf(hasRestart, [&] {
++        auto size = u32(m_info.inputVertices);
++        auto first = load(m_primitive);
++
++        if (isPoint) {
++          size = xfbDword(offsetof(DxvkGsEmulationXfbData, pointsPerPrimitive));
++          first = emit(ir::Op::UDiv(type, first, size));
++        }
++
++        for (uint32_t i = 0u; i < 3u; i++) {
++          auto isRestart = loadIndex(emit(ir::Op::IAdd(type, first, u32(i)))).second;
++          isRestart = emit(ir::Op::BAnd(boolean, isRestart, emit(ir::Op::ULt(boolean, u32(i), size))));
++          store(m_primitiveValid, emit(ir::Op::Select(type, isRestart, u32(0u), load(m_primitiveValid))));
++        }
++
++        store(m_stripStart, first);
++
++        auto loop = emit(ir::Op::ScopedLoop(ir::SsaDef()));
++
++        emitIf(emit(ir::Op::IEq(boolean, load(m_stripStart), u32(0u))), [&] {
++          emit(ir::Op::ScopedLoopBreak(loop));
++        });
++
++        auto prev = emit(ir::Op::ISub(type, load(m_stripStart), u32(1u)));
++
++        emitIf(loadIndex(prev).second, [&] {
++          emit(ir::Op::ScopedLoopBreak(loop));
++        });
++
++        store(m_stripStart, prev);
++
++        auto endLoop = emit(ir::Op::ScopedEndLoop(loop));
++        b.rewriteOp(loop, ir::Op::ScopedLoop(endLoop));
++      });
++    }
++
++
++    ir::SsaDef emitFetchFunction() {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++
++      m_insert = m_mainFn;
++
++      auto function = emit(ir::Op::Function(ir::ScalarType::eVoid));
++      b.add(ir::Op::DebugName(function, "fetch"));
++
++      auto dword = [&] (size_t byteOffset) { return drawDword(byteOffset); };
++      auto qword = [&] (size_t byteOffset) { return drawQword(byteOffset); };
++
++      // Compute vertex number and load the index
++      auto isStrip = emit(ir::Op::INe(boolean, dword(offsetof(DxvkGsEmulationData, isStrip)), u32(0u)));
++      auto number = emitVertexNumber(load(m_primitive), load(m_corner), isStrip,
++        dword(offsetof(DxvkGsEmulationData, primitiveCount)));
++
++      auto position = emit(ir::Op::IAdd(type, dword(offsetof(DxvkGsEmulationData, firstIndex)), number));
++      auto isIndexed = emit(ir::Op::INe(boolean, dword(offsetof(DxvkGsEmulationData, indexType)), u32(0u)));
++
++      auto [index, isRestart] = loadIndex(number);
++      store(m_primitiveValid, emit(ir::Op::Select(type, isRestart, u32(0u), load(m_primitiveValid))));
++
++      // As opposed to Vulkan, the vertex ID does not include any offsets
++      store(m_vertexId, emit(ir::Op::Select(type, isIndexed, index, number)));
++
++      auto vertexIndex = emit(ir::Op::Select(type, isIndexed,
++        emit(ir::Op::IAdd(type, index, dword(offsetof(DxvkGsEmulationData, vertexOffset)))), position));
++
++      auto instance = load(m_instance);
++      auto firstInstance = dword(offsetof(DxvkGsEmulationData, firstInstance));
++
++      for (const auto& input : m_vsInputs) {
++        size_t base = offsetof(DxvkGsEmulationData, attributes) + input.location * sizeof(DxvkGsEmulationAttribute);
++
++        auto pointer = bufferPointer(qword(base + offsetof(DxvkGsEmulationAttribute, address)), ir::UavFlag::eReadOnly);
++        auto elementCount = dword(base + offsetof(DxvkGsEmulationAttribute, elementCount));
++        auto stride = dword(base + offsetof(DxvkGsEmulationAttribute, stride));
++        auto rate = dword(base + offsetof(DxvkGsEmulationAttribute, rate));
++        auto format = dword(base + offsetof(DxvkGsEmulationAttribute, format));
++        auto bitOffsets = dword(base + offsetof(DxvkGsEmulationAttribute, bitOffsets));
++        auto bitCounts = dword(base + offsetof(DxvkGsEmulationAttribute, bitCounts));
++
++        // A divisor of zero repeats the first element for all instances
++        auto divisor = emit(ir::Op::IAnd(type, rate, u32(~DxvkGsEmulationAttribute::InstanceRate)));
++        auto hasDivisor = emit(ir::Op::INe(boolean, divisor, u32(0u)));
++        auto step = emit(ir::Op::Select(type, hasDivisor, emit(ir::Op::UDiv(type, instance,
++          emit(ir::Op::Select(type, hasDivisor, divisor, u32(1u))))), u32(0u)));
++
++        auto elementIndex = emit(ir::Op::Select(type,
++          emit(ir::Op::INe(boolean, rate, u32(0u))),
++          emit(ir::Op::IAdd(type, firstInstance, step)), vertexIndex));
++
++        auto isValid = emit(ir::Op::ULt(boolean, elementIndex, elementCount));
++        auto elementOffset = emit(ir::Op::IMul(type, elementIndex, stride));
++
++        auto encoding = emit(ir::Op::IAnd(type, format, u32(0xffu)));
++        auto isInteger = emit(ir::Op::INe(boolean, emit(ir::Op::IAnd(type, format,
++          u32(uint32_t(DxvkGsEmulationFormat::IntegerBit)))), u32(0u)));
++
++        for (uint32_t c = 0u; c < 4u; c++) {
++          if (!(input.componentMask & (1u << c)))
++            continue;
++
++          auto bitOffset = emit(ir::Op::UBitExtract(type, bitOffsets, u32(8u * c), u32(8u)));
++          auto bitCount = emit(ir::Op::UBitExtract(type, bitCounts, u32(8u * c), u32(8u)));
++
++          auto byteOffset = emit(ir::Op::IAdd(type, elementOffset, emit(ir::Op::UShr(type, bitOffset, u32(3u)))));
++          auto dwordIndex = emit(ir::Op::Select(type, isValid, emit(ir::Op::UShr(type, byteOffset, u32(2u))), u32(0u)));
++          auto shift = emit(ir::Op::IAdd(type,
++            emit(ir::Op::IShl(type, emit(ir::Op::IAnd(type, byteOffset, u32(3u))), u32(3u))),
++            emit(ir::Op::IAnd(type, bitOffset, u32(7u)))));
++
++          auto bits = loadMemory(type, pointer, dwordIndex);
++          auto value = emitDecode(bits, shift, bitCount, encoding);
++
++          auto missing = c == 3u
++            ? emit(ir::Op::Select(type, isInteger, u32(1u), u32(0x3f800000u)))
++            : u32(0u);
++
++          value = emit(ir::Op::Select(type, isValid, value, u32(0u)));
++          value = emit(ir::Op::Select(type, emit(ir::Op::IEq(boolean, bitCount, u32(0u))), missing, value));
++
++          store(m_vsInTmps.at((input.location << 8) | c), value);
++        }
++      }
++
++      emit(ir::Op::Return());
++      emit(ir::Op::FunctionEnd());
++      return function;
++    }
++
++
++    // Extracts and converts one component of a vertex attribute
++    ir::SsaDef emitDecode(ir::SsaDef bits, ir::SsaDef shift, ir::SsaDef count, ir::SsaDef encoding) {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++      const auto f32 = ir::ScalarType::eF32;
++
++      auto uintValue = emit(ir::Op::UBitExtract(type, bits, shift, count));
++      auto sintValue = emit(ir::Op::SBitExtract(ir::ScalarType::eI32,
++        emit(ir::Op::Cast(ir::ScalarType::eI32, bits)), shift, count));
++
++      auto uintFloat = emit(ir::Op::ConvertItoF(f32, uintValue));
++      auto sintFloat = emit(ir::Op::ConvertItoF(f32, sintValue));
++
++      // Normalized components have no more than 16 bits
++      auto smallCount = emit(ir::Op::UMin(type, count, u32(16u)));
++      auto uintMax = emit(ir::Op::ISub(type, emit(ir::Op::IShl(type, u32(1u), smallCount)), u32(1u)));
++      auto sintMax = emit(ir::Op::UShr(type, uintMax, u32(1u)));
++
++      auto normalize = [&] (ir::SsaDef value, ir::SsaDef max) {
++        auto divisor = emit(ir::Op::ConvertItoF(f32, emit(ir::Op::Select(type,
++          emit(ir::Op::IEq(boolean, max, u32(0u))), u32(1u), max))));
++        return emit(ir::Op::FDiv(f32, value, divisor));
++      };
++
++      auto unorm = normalize(uintFloat, uintMax);
++      auto snorm = emit(ir::Op::FMax(f32, normalize(sintFloat, sintMax), b.makeConstant(-1.0f)));
++
++      // Small floats are half floats without a sign and with fewer mantissa bits
++      auto unpackHalf = [&] (ir::SsaDef value) {
++        return emit(ir::Op::CompositeExtract(f32,
++          emit(ir::Op::ConvertPackedF16toF32(ir::BasicType(f32, 2u), value)), u32(0u)));
++      };
++
++      auto half = unpackHalf(uintValue);
++      auto ufloat = unpackHalf(emit(ir::Op::IShl(type, uintValue,
++        emit(ir::Op::ISub(type, u32(15u), emit(ir::Op::UMin(type, count, u32(15u))))))));
++
++      std::array<std::pair<DxvkGsEmulationFormat, ir::SsaDef>, 7u> cases = {{
++        { DxvkGsEmulationFormat::SInt,    sintValue },
++        { DxvkGsEmulationFormat::UNorm,   unorm     },
++        { DxvkGsEmulationFormat::SNorm,   snorm     },
++        { DxvkGsEmulationFormat::UScaled, uintFloat },
++        { DxvkGsEmulationFormat::SScaled, sintFloat },
++        { DxvkGsEmulationFormat::Float,   half      },
++        { DxvkGsEmulationFormat::UFloat,  ufloat    },
++      }};
++
++      auto result = uintValue;
++
++      for (const auto& e : cases) {
++        result = emit(ir::Op::Select(type,
++          emit(ir::Op::IEq(boolean, encoding, u32(uint32_t(e.first)))),
++          emit(ir::Op::Cast(type, e.second)), result));
++      }
++
++      return result;
++    }
++
++
++    void emitVertexMain(ir::SsaDef fetchFn) {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++
++      // Append code to the end of the shader
++      m_insert = ir::SsaDef();
++
++      // Find out which vertex of which primitive to return
++      auto vertex = emit(ir::Op::InputLoad(type, m_vertexIn, ir::SsaDef()));
++      auto count = u32(m_info.outputVertices);
++      auto primitives = u32(std::max(m_info.maxPrimitives, 1u));
++      auto instances = u32(m_info.instances);
++
++      auto primitive = emit(ir::Op::UDiv(type, vertex, count));
++      auto invocation = emit(ir::Op::UDiv(type, primitive, primitives));
++
++      store(m_targetCorner, emit(ir::Op::UMod(type, vertex, count)));
++      store(m_targetPrimitive, emit(ir::Op::UMod(type, primitive, primitives)));
++      store(m_gsInstance, emit(ir::Op::UMod(type, invocation, instances)));
++      store(m_primitive, emit(ir::Op::UDiv(type, invocation, instances)));
++      store(m_instance, emit(ir::Op::InputLoad(type, m_instanceIn, ir::SsaDef())));
++
++      emitVertexShaderCalls(fetchFn);
++
++      store(m_stripBase, u32(0u));
++      store(m_stripPos, u32(0u));
++      store(m_found, u32(0u));
++      updateStrip();
++
++      emit(ir::Op::FunctionCall(ir::Type(), m_gs.lookup(m_gs.mainFn)));
++
++      auto isValid = emit(ir::Op::BAnd(boolean,
++        emit(ir::Op::INe(boolean, load(m_found), u32(0u))),
++        emit(ir::Op::INe(boolean, load(m_primitiveValid), u32(0u)))));
++
++      for (const auto& output : m_gsOutputs) {
++        bool isPosition = (output.key & 0xfffffu) == (0x10000u | (uint32_t(ir::BuiltIn::ePosition) << 8));
++
++        for (uint32_t i = 0u; i < output.components; i++) {
++          auto value = emit(ir::Op::ScratchLoad(type, m_gsOutArray, u32(m_gsOutSlots.at(output.key + i))));
++
++          // Primitives that the geometry shader has not emitted get the same
++          // position for all vertices, which is also outside of the view.
++          uint32_t invalid = isPosition ? (i == 3u ? 0x3f800000u : (i == 2u ? 0u : 0xc0800000u)) : 0u;
++          value = emit(ir::Op::Select(type, isValid, value, u32(invalid)));
++
++          emit(ir::Op::OutputStore(output.dcl,
++            output.isScalar ? ir::SsaDef() : u32(i),
++            fromBits(output.type.getBaseType(0u).getBaseType(), value)));
++        }
++      }
++
++      emit(ir::Op::Return());
++      emit(ir::Op::FunctionEnd());
++    }
++
++
++    void emitVertexShaderCalls(ir::SsaDef fetchFn) {
++      emitPrimitiveRestart();
++
++      for (uint32_t i = 0u; i < m_info.inputVertices; i++) {
++        store(m_corner, u32(i));
++        emit(ir::Op::FunctionCall(ir::Type(), fetchFn));
++        emit(ir::Op::FunctionCall(ir::Type(), m_vs.lookup(m_vs.mainFn)));
++      }
++    }
++
++
++    void emitComputeMain(ir::SsaDef fetchFn) {
++      const auto type = ir::ScalarType::eU32;
++      const auto boolean = ir::ScalarType::eBool;
++
++      m_insert = ir::SsaDef();
++
++      auto thread = emit(ir::Op::InputLoad(type, m_threadIn, u32(0u)));
++      auto isWrite = emit(ir::Op::INe(boolean, emit(ir::Op::PushDataLoad(type, m_xfbWrite, ir::SsaDef())), u32(0u)));
++      auto isValid = emit(ir::Op::ULt(boolean, thread, xfbDword(offsetof(DxvkGsEmulationXfbData, invocations))));
++
++      for (auto& stream : m_xfbStreams)
++        store(stream.count, u32(0u));
++
++      emitIf(isValid, [&] {
++        // Invocations are ordered by instance first, then by primitive
++        auto dataVa = emit(ir::Op::PushDataLoad(ir::ScalarType::eU64, m_dataAddress, ir::SsaDef()));
++        auto primitiveCount = loadMemory(type, bufferPointer(dataVa, ir::UavFlag::eReadOnly),
++          u32(offsetof(DxvkGsEmulationData, primitiveCount) / 4u));
++
++        auto instances = u32(m_info.instances);
++        auto primitive = emit(ir::Op::UDiv(type, thread, instances));
++        auto divisor = emit(ir::Op::UMax(type, primitiveCount, u32(1u)));
++
++        store(m_gsInstance, emit(ir::Op::UMod(type, thread, instances)));
++        store(m_primitive, emit(ir::Op::UMod(type, primitive, divisor)));
++        store(m_instance, emit(ir::Op::UDiv(type, primitive, divisor)));
++
++        emitVertexShaderCalls(fetchFn);
++
++        // Find out where to write the first primitive. If the number
++        // of primitives is not fixed, a previous pass has counted them.
++        auto isFixed = emit(ir::Op::INe(boolean, xfbDword(offsetof(DxvkGsEmulationXfbData, isFixed)), u32(0u)));
++        auto counts = bufferPointer(xfbQword(offsetof(DxvkGsEmulationXfbData, countAddress)), ir::UavFlag::eReadOnly);
++        auto group = emit(ir::Op::UDiv(type, thread, u32(DxvkGsEmulationGroupSize)));
++
++        auto mayWrite = emit(ir::Op::BAnd(boolean, isWrite,
++          emit(ir::Op::INe(boolean, load(m_primitiveValid), u32(0u)))));
++
++        for (size_t i = 0u; i < m_xfbStreams.size(); i++) {
++          auto& stream = m_xfbStreams[i];
++
++          auto loadCount = [&] (size_t byteOffset, ir::SsaDef row) {
++            auto index = emit(ir::Op::IAdd(type, xfbDword(byteOffset), emit(ir::Op::IAdd(type,
++              emit(ir::Op::IMul(type, row, u32(m_xfbStreams.size()))), u32(i)))));
++            auto cond = emit(ir::Op::BAnd(boolean, isWrite, emit(ir::Op::BNot(boolean, isFixed))));
++            return loadMemory(type, counts, emit(ir::Op::Select(type, cond, index, u32(0u))));
++          };
++
++          auto counted = emit(ir::Op::IAdd(type,
++            loadCount(offsetof(DxvkGsEmulationXfbData, prefixOffset), thread),
++            loadCount(offsetof(DxvkGsEmulationXfbData, sumOffset), group)));
++          auto fixed = emit(ir::Op::IMul(type, thread, u32(m_info.fixedPrimitives.at(i))));
++
++          store(stream.first, emit(ir::Op::Select(type, isFixed, fixed, counted)));
++          store(stream.limit, emit(ir::Op::Select(type, mayWrite,
++            xfbDword(offsetof(DxvkGsEmulationXfbData, capacity) + i * sizeof(uint32_t)), u32(0u))));
++          store(stream.stripPos, u32(0u));
++        }
++
++        emit(ir::Op::FunctionCall(ir::Type(), m_gs.lookup(m_gs.mainFn)));
++
++        // Nothing is written for primitives that contain the restart index
++        for (auto& stream : m_xfbStreams) {
++          store(stream.count, emit(ir::Op::Select(type,
++            emit(ir::Op::INe(boolean, load(m_primitiveValid), u32(0u))), load(stream.count), u32(0u))));
++        }
++      });
++
++      emitIf(emit(ir::Op::BNot(boolean, isWrite)), [&] {
++        auto counts = bufferPointer(xfbQword(offsetof(DxvkGsEmulationXfbData, countAddress)), ir::UavFlag::eWriteOnly);
++
++        for (size_t i = 0u; i < m_xfbStreams.size(); i++) {
++          auto index = emit(ir::Op::IAdd(type, emit(ir::Op::IMul(type, thread, u32(m_xfbStreams.size()))), u32(i)));
++          emit(ir::Op::MemoryStore(counts, index, load(m_xfbStreams[i].count), sizeof(uint32_t)));
++        }
++      });
++
++      emit(ir::Op::Return());
++      emit(ir::Op::FunctionEnd());
++    }
++
++    ir::SsaDef m_insert = { };
++
++  };
++
++
++  DxvkGsEmulationConverter::DxvkGsEmulationConverter(
++          Rc<DxvkIrShaderConverter>   vs,
++          Rc<DxvkIrShaderConverter>   gs,
++    const DxvkIrShaderCreateInfo&     gsInfo,
++          DxvkGsEmulationMode         mode)
++  : m_vs(std::move(vs)), m_gs(std::move(gs)), m_gsInfo(gsInfo), m_mode(mode) {
++
++  }
++
++
++  DxvkGsEmulationConverter::~DxvkGsEmulationConverter() {
++
++  }
++
++
++  void DxvkGsEmulationConverter::convertShader(
++          ir::Builder&              builder) {
++    ir::Builder vs;
++    m_vs->convertShader(vs);
++
++    ir::Builder gs;
++    m_gs->convertShader(gs);
++
++    DxvkGsMerger merger(builder, vs, gs, m_gsInfo, m_mode);
++    m_info = merger.run();
++    m_info.isPassthrough = m_gs->isPassthroughGs();
++  }
++
++
++  uint32_t DxvkGsEmulationConverter::determineResourceIndex(
++          ir::ShaderStage           stage,
++          ir::ScalarType            type,
++          uint32_t                  regSpace,
++          uint32_t                  regIndex) const {
++    if (regIndex >= GsRegisterOffset) {
++      return m_gs->determineResourceIndex(ir::ShaderStage::eGeometry,
++        type, regSpace, regIndex - GsRegisterOffset);
++    }
++
++    return m_vs->determineResourceIndex(ir::ShaderStage::eVertex, type, regSpace, regIndex);
++  }
++
++
++  void DxvkGsEmulationConverter::dumpSource(const std::string& path) const {
++    // Both shaders have been dumped already
++  }
++
++
++  std::string DxvkGsEmulationConverter::getDebugName() const {
++    return str::format(m_vs->getDebugName(), "+", m_gs->getDebugName(),
++      m_mode == DxvkGsEmulationMode::StreamOutput ? "+so" : "");
++  }
++
++}
+--- /dev/null
++++ b/src/dxvk/src/dxvk/dxvk_shader_gs.h
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include "dxvk_gs_emulation.h"
++#include "dxvk_shader_ir.h"
++
++namespace dxvk {
++
++  /**
++   * \brief Converter that merges a vertex and a geometry shader
++   */
++  class DxvkGsEmulationConverter : public DxvkIrShaderConverter {
++
++  public:
++
++    /// Offset for the register indices of geometry shader resources
++    static constexpr uint32_t GsRegisterOffset = 0x100u;
++
++    DxvkGsEmulationConverter(
++            Rc<DxvkIrShaderConverter>   vs,
++            Rc<DxvkIrShaderConverter>   gs,
++      const DxvkIrShaderCreateInfo&     gsInfo,
++            DxvkGsEmulationMode         mode);
++
++    ~DxvkGsEmulationConverter();
++
++    void convertShader(
++            dxbc_spv::ir::Builder&    builder);
++
++    VkShaderStageFlagBits getStage() const {
++      return m_mode == DxvkGsEmulationMode::StreamOutput
++        ? VK_SHADER_STAGE_COMPUTE_BIT
++        : VK_SHADER_STAGE_VERTEX_BIT;
++    }
++
++    uint32_t determineResourceIndex(
++            dxbc_spv::ir::ShaderStage stage,
++            dxbc_spv::ir::ScalarType  type,
++            uint32_t                  regSpace,
++            uint32_t                  regIndex) const;
++
++    void dumpSource(const std::string& path) const;
++
++    std::string getDebugName() const;
++
++    /**
++     * \brief Queries emulation parameters
++     *
++     * Only valid after the shader has been converted.
++     */
++    DxvkGsEmulationInfo getInfo() const {
++      return m_info;
++    }
++
++  private:
++
++    Rc<DxvkIrShaderConverter> m_vs;
++    Rc<DxvkIrShaderConverter> m_gs;
++
++    DxvkIrShaderCreateInfo    m_gsInfo;
++    DxvkGsEmulationMode       m_mode = DxvkGsEmulationMode::Rasterize;
++
++    DxvkGsEmulationInfo       m_info = { };
++
++  };
++
++}
+--- a/src/dxvk/src/dxvk/dxvk_shader_ir.cpp
++++ b/src/dxvk/src/dxvk/dxvk_shader_ir.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include <util/util_log.h>
+ 
++#include "dxvk_gs_emulation.h"
+ #include "dxvk_shader_ir.h"
+ 
+ namespace dxvk {
+@@ -2016,6 +2017,27 @@
+ 
+   void DxvkIrShader::compile() {
+     convertIr(nullptr);
++  }
++
++
++  // Must only be called from a catch block
++  static std::string getExceptionMessage() {
++    try {
++      throw;
++    } catch (const DxvkError& e) {
++      return e.message();
++    } catch (const std::exception& e) {
++      return e.what();
++    } catch (...) {
++      return "Unknown error";
++    }
++  }
++
++
++  bool DxvkIrShader::isValid() {
++    convertIr("isValid()");
++
++    return !m_invalid;
+   }
+ 
+ 
+@@ -2024,11 +2046,29 @@
+     const DxvkShaderLinkage*          linkage) {
+     convertIr("getCode()");
+ 
++    if (m_invalid)
++      return SpirvCodeBuffer();
++
++    try {
++      return lowerToSpirv(bindings, linkage);
++    } catch (...) {
++      Logger::err(str::format("Failed to generate code for shader ", m_debugName, ": ", getExceptionMessage()));
++      return SpirvCodeBuffer();
++    }
++  }
++
++
++  SpirvCodeBuffer DxvkIrShader::lowerToSpirv(
++    const DxvkShaderBindingMap*       bindings,
++    const DxvkShaderLinkage*          linkage) {
+     DxvkDxbcSpirvLogger logger(debugName());
+ 
+     dxbc_spv::ir::Builder irBuilder;
+     deserializeIr(irBuilder);
+ 
++    if (m_metadata.stage == VK_SHADER_STAGE_FRAGMENT_BIT && linkage)
++      lowerPrimitiveIdInput(irBuilder, *linkage);
++
+     // Fix up shader I/O based on shader linkage
+     { dxbc_spv::ir::LowerIoPass ioPass(irBuilder);
+       if (linkage) {
+@@ -2185,8 +2225,18 @@
+     if (!dumpPath.empty())
+       dumpSource(dumpPath);
+ 
+-    convertShader();
++    try {
++      convertShader();
++    } catch (...) {
++      Logger::err(str::format("Failed to convert shader ", m_debugName, ": ", getExceptionMessage()));
+ 
++      m_metadata = DxvkShaderMetadata();
++      m_metadata.stage = m_baseIr->getStage();
++      m_layout = DxvkPipelineLayoutBuilder(m_metadata.stage);
++      m_ir.clear();
++      m_invalid = true;
++    }
++
+     // Destroy original converter, we no longer need it
+     m_baseIr = nullptr;
+ 
+@@ -2282,6 +2332,35 @@
+     serializer.serialize(data.data(), data.size());
+ 
+     m_ir = std::move(data);
++  }
++
++
++  void DxvkIrShader::lowerPrimitiveIdInput(
++          dxbc_spv::ir::Builder&      builder,
++    const DxvkShaderLinkage&          linkage) {
++    bool hasPrimitiveId = false;
++
++    for (uint32_t i = 0u; i < linkage.prevStageOutputs.getVarCount(); i++) {
++      auto var = linkage.prevStageOutputs.getVar(i);
++
++      hasPrimitiveId |= var.builtIn == spv::BuiltInMax
++                     && var.location == DxvkGsEmulationPrimitiveIdLocation;
++    }
++
++    if (!hasPrimitiveId)
++      return;
++
++    auto [a, b] = builder.getDeclarations();
++
++    for (auto iter = a; iter != b; iter++) {
++      if (iter->getOpCode() == dxbc_spv::ir::OpCode::eDclInputBuiltIn
++       && dxbc_spv::ir::BuiltIn(iter->getOperand(1u)) == dxbc_spv::ir::BuiltIn::ePrimitiveId) {
++        builder.rewriteOp(iter->getDef(), dxbc_spv::ir::Op::DclInput(iter->getType(),
++          dxbc_spv::ir::SsaDef(iter->getOperand(0u)), DxvkGsEmulationPrimitiveIdLocation, 0u,
++          dxbc_spv::ir::InterpolationMode::eFlat));
++        break;
++      }
++    }
+   }
+ 
+ 
+--- a/src/dxvk/src/dxvk/dxvk_shader_ir.h
++++ b/src/dxvk/src/dxvk/dxvk_shader_ir.h
+@@ -67,6 +67,14 @@
+             dxbc_spv::ir::Builder&    builder) = 0;
+ 
+     /**
++     * \brief Queries shader stage
++     *
++     * Must be known even if the shader cannot be converted.
++     * \returns Stage of the converted shader
++     */
++    virtual VkShaderStageFlagBits getStage() const = 0;
++
++    /**
+      * \brief Maps IR binding to internal resource index
+      *
+      * \param [in] stage Shader stage
+@@ -92,6 +100,14 @@
+      */
+     virtual std::string getDebugName() const = 0;
+ 
++    /**
++     * \brief Checks for geometry shaders without actual code
++     *
++     * These only exist to write vertex shader outputs to buffers.
++     * \returns \c true if the shader passes all inputs on
++     */
++    virtual bool isPassthroughGs() const { return false; }
++
+   private:
+ 
+     std::atomic<uint32_t> m_useCount = { };
+@@ -123,6 +139,26 @@
+     ~DxvkIrShader();
+ 
+     /**
++     * \brief Keeps the shader converter around
++     *
++     * Needed for vertex and geometry shaders if geometry shaders have
++     * to be emulated, since the original code is converted again then.
++     * Must be called before the shader is used for rendering.
++     * \param [in] converter Shader converter
++     */
++    void setConverter(Rc<DxvkIrShaderConverter> converter) {
++      m_converter = std::move(converter);
++    }
++
++    /**
++     * \brief Retrieves shader converter
++     * \returns Converter, or \c nullptr if none was set
++     */
++    Rc<DxvkIrShaderConverter> getConverter() const {
++      return m_converter;
++    }
++
++    /**
+      * \brief Queries shader create info
+      * \returns Shader create info
+      */
+@@ -169,6 +205,14 @@
+     void dump(std::ostream& outputStream);
+ 
+     /**
++     * \brief Checks whether the shader could be converted
++     *
++     * Compiles the shader on demand. If this returns \c false, no code
++     * is available and anything using the shader must be skipped.
++     */
++    bool isValid();
++
++    /**
+      * \brief Queries serialized IR
+      */
+     std::pair<const uint8_t*, size_t> getSerializedIr();
+@@ -182,6 +226,7 @@
+   private:
+ 
+     Rc<DxvkIrShaderConverter>     m_baseIr;
++    Rc<DxvkIrShaderConverter>     m_converter;
+     std::string                   m_debugName;
+ 
+     DxvkIrShaderCreateInfo        m_info;
+@@ -190,6 +235,7 @@
+     dxvk::mutex                   m_mutex;
+ 
+     std::vector<uint8_t>          m_ir;
++    bool                          m_invalid = false;
+     std::atomic<bool>             m_convertedIr = { false };
+ 
+     DxvkShaderMetadata            m_metadata = { };
+@@ -198,10 +244,19 @@
+ 
+     void convertShader();
+ 
++    SpirvCodeBuffer lowerToSpirv(
++      const DxvkShaderBindingMap*       bindings,
++      const DxvkShaderLinkage*          linkage);
++
+     void serializeIr(const dxbc_spv::ir::Builder& builder);
+ 
+     void deserializeIr(dxbc_spv::ir::Builder& builder) const;
+ 
++    // Reads the primitive number from what an emulated geometry shader writes
++    static void lowerPrimitiveIdInput(
++            dxbc_spv::ir::Builder&  builder,
++      const DxvkShaderLinkage&      linkage);
++
+     void dumpSource(const std::string& dumpPath);
+ 
+     void dumpSpv(const std::string& dumpPath);
+--- a/src/dxvk/src/dxvk/dxvk_util.h
++++ b/src/dxvk/src/dxvk/dxvk_util.h
+@@ -4,7 +4,25 @@
+ #include "dxvk_limits.h"
+ 
+ namespace dxvk::util {
++
++  /**
++   * \brief Finds a sample count that the device has
++   *
++   * Feature level 11_0 requires eight samples, and VMware's driver in
++   * the guest offers that level only with them. Apple GPUs have four at
++   * most, which take their place; shaders wrap the sample index.
++   * \param [in] count Sample count of the application
++   * \param [in] available Sample counts of the device
++   */
++  inline VkSampleCountFlagBits pickSampleCount(
++          VkSampleCountFlagBits     count,
++          VkSampleCountFlags        available) {
++    return count == VK_SAMPLE_COUNT_8_BIT && !(available & VK_SAMPLE_COUNT_8_BIT) && (available & VK_SAMPLE_COUNT_4_BIT)
++      ? VK_SAMPLE_COUNT_4_BIT
++      : count;
++  }
+ 
++
+   /**
+    * \brief Debug utils label type
+    */
+--- a/src/dxvk/src/dxvk/meson.build
++++ b/src/dxvk/src/dxvk/meson.build
+@@ -4,6 +4,8 @@
+ 
+   'shaders/dxvk_dummy_frag.frag',
+ 
++  'shaders/dxvk_gs_helper.comp',
++
+   'shaders/dxvk_mipgen.comp',
+ 
+   'shaders/dxvk_present_frag.frag',
+@@ -72,6 +74,7 @@
+   'dxvk_shader.cpp',
+   'dxvk_shader_builtin.cpp',
+   'dxvk_shader_cache.cpp',
++  'dxvk_shader_gs.cpp',
+   'dxvk_shader_io.cpp',
+   'dxvk_shader_ir.cpp',
+   'dxvk_shader_key.cpp',
+@@ -98,6 +101,10 @@
+ endif
+ 
+ dxvk_extra_deps = [ dependency('threads') ]
++if platform == 'darwin'
++  dxvk_extra_deps += [ cpp.find_library('objc') ]
++  dxvk_src += [ 'dxvk_sampler_metal.cpp' ]
++endif
+ if platform == 'linux'
+   dxvk_extra_deps += [ cpp.find_library('dl', required: false) ]
+ endif
+--- /dev/null
++++ b/src/dxvk/src/dxvk/shaders/dxvk_gs_helper.comp
+@@ -0,0 +1,248 @@
++#version 460
++
++#extension GL_EXT_buffer_reference2 : enable
++#extension GL_EXT_scalar_block_layout : enable
++#extension GL_EXT_shader_explicit_arithmetic_types : enable
++
++// Helper passes for emulated geometry shaders and stream output, see
++// dxvk_gs_emulation.h. The merged shader does the actual work.
++
++#define MODE_PREPARE  0   /* Read draw parameters written by the GPU */
++#define MODE_SCAN     1   /* Sum up primitive counts within a workgroup */
++#define MODE_COMMIT   2   /* Compute offsets, update counters and queries */
++
++#define SOURCE_DRAW         1
++#define SOURCE_DRAW_INDEXED 2
++#define SOURCE_COUNTER      3
++
++#define GROUP_SIZE 64
++
++layout(local_size_x = GROUP_SIZE) in;
++
++layout(buffer_reference, buffer_reference_align = 4, scalar)
++buffer Dwords { uint data[]; };
++
++layout(buffer_reference, buffer_reference_align = 8, scalar)
++writeonly buffer QueryResult { uint64_t written; uint64_t needed; };
++
++// Must match DxvkGsEmulationData
++layout(buffer_reference, buffer_reference_align = 8, scalar)
++buffer DrawData {
++  uint64_t  indexAddress;
++  uint      indexLimit;
++  uint      indexType;
++  uint      firstIndex;
++  int       vertexOffset;
++  uint      firstInstance;
++  uint      isStrip;
++  uint      primitiveCount;
++  uint      primitiveRestart;
++  uint      indexBias;
++  uint      reserved;
++  uint      drawArgs[4];
++};
++
++// Must match DxvkGsEmulationXfbBuffer
++struct XfbBuffer {
++  uint64_t  address;
++  uint64_t  counterAddress;
++  uint      size;
++  uint      stride;
++  uint      stream;
++  uint      offset;
++};
++
++// Must match DxvkGsEmulationXfbData
++layout(buffer_reference, buffer_reference_align = 8, scalar)
++buffer XfbData {
++  uint64_t  countAddress;
++  uint      prefixOffset;
++  uint      sumOffset;
++  uint      invocations;
++  uint      maxInvocations;
++  uint      gsInstances;
++  uint      streamCount;
++  uint      isFixed;
++  uint      outputVertices;
++  uint      pointsPerPrimitive;
++  uint      reserved;
++  uint      fixedPrimitives[4];
++  uint      capacity[4];
++  uint      dispatchArgs[4];
++  uint64_t  queryAddress[4];
++  XfbBuffer buffers[4];
++};
++
++// Must match DxvkGsEmulationArgs
++layout(push_constant, scalar)
++uniform Args {
++  DrawData  drawData;
++  XfbData   xfbData;
++  Dwords    source;
++  uint      sourceType;
++  uint      mode;
++  uint      inputVertices;
++  uint      isStrip;
++  uint      invocationsPerPrimitive;
++  uint      pointsPerPrimitive;
++  uint      counterDivisor;
++  uint      counterBias;
++};
++
++
++uint computePrimitiveCount(uint vertices) {
++  if (isStrip == 0u)
++    return vertices / inputVertices;
++
++  uint extra = inputVertices == 6u ? 4u : inputVertices - 1u;
++  return (max(vertices, extra) - extra) / (inputVertices == 6u ? 2u : 1u);
++}
++
++
++void prepare() {
++  uint vertices = 0u;
++  uint instances = 0u;
++  uint first = 0u;
++  int vertexOffset = 0;
++  uint firstInstance = 0u;
++
++  if (sourceType == SOURCE_COUNTER) {
++    uint size = source.data[0];
++    vertices = (max(size, counterBias) - counterBias) / max(counterDivisor, 1u);
++    instances = 1u;
++  } else {
++    vertices = source.data[0];
++    instances = source.data[1];
++    first = source.data[2];
++
++    if (sourceType == SOURCE_DRAW_INDEXED) {
++      vertexOffset = int(source.data[3]);
++      firstInstance = source.data[4];
++    } else {
++      firstInstance = source.data[3];
++    }
++  }
++
++  uint primitives = computePrimitiveCount(vertices) * pointsPerPrimitive;
++
++  if (invocationsPerPrimitive != 0u)
++    primitives = min(primitives, 0xffffffffu / invocationsPerPrimitive);
++
++  drawData.firstIndex = first;
++  drawData.vertexOffset = vertexOffset;
++  drawData.firstInstance = firstInstance;
++  drawData.primitiveCount = primitives;
++
++  drawData.drawArgs[0] = primitives * invocationsPerPrimitive;
++  drawData.drawArgs[1] = instances;
++  drawData.drawArgs[2] = 0u;
++  drawData.drawArgs[3] = 0u;
++
++  if (uint64_t(xfbData) != 0ul) {
++    uint64_t total = uint64_t(primitives) * uint64_t(instances) * uint64_t(xfbData.gsInstances);
++    uint invocations = uint(min(total, uint64_t(xfbData.maxInvocations)));
++
++    xfbData.invocations = invocations;
++    xfbData.dispatchArgs[0] = (invocations + GROUP_SIZE - 1u) / GROUP_SIZE;
++    xfbData.dispatchArgs[1] = 1u;
++    xfbData.dispatchArgs[2] = 1u;
++  }
++}
++
++
++void scan() {
++  // The merged shader writes zeroes for the remaining invocations of the last group
++  Dwords counts = Dwords(xfbData.countAddress);
++
++  uint streamCount = xfbData.streamCount;
++  uint first = gl_WorkGroupID.x * GROUP_SIZE;
++
++  for (uint s = 0u; s < streamCount; s++) {
++    uint sum = 0u;
++
++    for (uint i = 0u; i < gl_LocalInvocationIndex; i++)
++      sum += counts.data[(first + i) * streamCount + s];
++
++    counts.data[xfbData.prefixOffset + gl_GlobalInvocationID.x * streamCount + s] = sum;
++
++    if (gl_LocalInvocationIndex == GROUP_SIZE - 1u) {
++      counts.data[xfbData.sumOffset + gl_WorkGroupID.x * streamCount + s] = sum
++        + counts.data[gl_GlobalInvocationID.x * streamCount + s];
++    }
++  }
++}
++
++
++void commit() {
++  Dwords counts = Dwords(xfbData.countAddress);
++
++  uint streamCount = xfbData.streamCount;
++  uint groupCount = (xfbData.invocations + GROUP_SIZE - 1u) / GROUP_SIZE;
++
++  for (uint s = 0u; s < streamCount; s++) {
++    uint total = 0u;
++
++    if (xfbData.isFixed != 0u) {
++      total = xfbData.invocations * xfbData.fixedPrimitives[s];
++    } else {
++      for (uint i = 0u; i < groupCount; i++) {
++        uint index = xfbData.sumOffset + i * streamCount + s;
++        uint sum = counts.data[index];
++        counts.data[index] = total;
++        total += sum;
++      }
++    }
++
++    // Only write primitives that fit into all buffers of the stream
++    uint capacity = 0xffffffffu;
++    bool hasBuffer = false;
++
++    for (uint i = 0u; i < 4u; i++) {
++      if (xfbData.buffers[i].address == 0ul || xfbData.buffers[i].stream != s)
++        continue;
++
++      uint size = xfbData.buffers[i].size;
++      uint offset = Dwords(xfbData.buffers[i].counterAddress).data[0];
++      uint primitiveSize = xfbData.buffers[i].stride * xfbData.outputVertices;
++
++      xfbData.buffers[i].offset = offset;
++      capacity = min(capacity, (max(size, offset) - offset) / max(primitiveSize, 1u));
++      hasBuffer = true;
++    }
++
++    if (!hasBuffer)
++      capacity = 0u;
++
++    // Vertex shader outputs are written one vertex at a time
++    capacity -= capacity % xfbData.pointsPerPrimitive;
++    xfbData.capacity[s] = capacity;
++
++    uint written = min(total, capacity);
++
++    for (uint i = 0u; i < 4u; i++) {
++      if (xfbData.buffers[i].address == 0ul || xfbData.buffers[i].stream != s)
++        continue;
++
++      Dwords(xfbData.buffers[i].counterAddress).data[0] = xfbData.buffers[i].offset
++        + written * xfbData.buffers[i].stride * xfbData.outputVertices;
++    }
++
++    if (xfbData.queryAddress[s] != 0ul) {
++      QueryResult result = QueryResult(xfbData.queryAddress[s]);
++      result.written = uint64_t(written / xfbData.pointsPerPrimitive);
++      result.needed = uint64_t(total / xfbData.pointsPerPrimitive);
++    }
++  }
++}
++
++
++void main() {
++  if (mode == MODE_SCAN) {
++    scan();
++  } else if (gl_GlobalInvocationID.x == 0u) {
++    if (mode == MODE_PREPARE)
++      prepare();
++    else
++      commit();
++  }
++}
+--- a/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_converter.h
++++ b/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_converter.h
+@@ -52,6 +52,8 @@
+     uint8_t classInstanceRegisterIndex = 0u;
+     /** Whether to externally limit tessellation factors */
+     bool limitTessFactor = false;
++    /** Whether to export cull distances as clip distances */
++    bool cullDistanceAsClipDistance = false;
+   };
+ 
+   Converter(Container container, const Options& options);
+--- a/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_io_map.cpp
++++ b/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_io_map.cpp
+@@ -976,27 +976,55 @@
+ 
+   /* Either no clip distances are declared properly at all, or some are
+    * missing from the signature. Pray that the app only uses one register. */
+-  if (elementShift >= 32u) {
++  bool isDeclared = elementShift < 32u;
++
++  if (!isDeclared) {
+     auto name = m_converter.makeRegisterDebugName(regType, regIndex, componentMask);
+     Logger::warn("Clip/Cull distance entries for ", name, " missing from signature.");
+ 
+     elementMask = uint8_t(componentMask);
+     elementShift = 0u;
++  }
++
++  /* Without cull distances in the API, use clip distances behind the ones of
++   * the shader. What is outside for all vertices vanishes in both cases. */
++  uint32_t arrayElements = util::popcnt(elementMask);
++  uint32_t firstElement = 0u;
++
++  if (m_converter.m_options.cullDistanceAsClipDistance && isDeclared) {
++    uint32_t otherMask = 0u;
++
++    auto otherEntries = signature->filter([sv, stream] (const SignatureEntry& e) {
++      return e.getStreamIndex() == stream &&
++             e.getSystemValue() == (sv == Sysval::eClipDistance
++               ? SignatureSysval::eCullDistance
++               : SignatureSysval::eClipDistance);
++    });
++
++    for (auto e = otherEntries; e != signature->end(); e++)
++      otherMask |= uint32_t(uint8_t(e->getComponentMask())) << (4u * e->getSemanticIndex());
++
++    arrayElements += util::popcnt(otherMask);
++
++    if (sv == Sysval::eCullDistance)
++      firstElement = util::popcnt(otherMask);
+   }
+ 
+   /* Declare actual built-in variable as necessary */
+-  auto& def = (sv == Sysval::eClipDistance)
++  bool isClip = sv == Sysval::eClipDistance || m_converter.m_options.cullDistanceAsClipDistance;
++
++  auto& def = isClip
+     ? (regType == RegisterType::eInput ? m_clipDistanceIn : m_clipDistanceOut)
+     : (regType == RegisterType::eInput ? m_cullDistanceIn : m_cullDistanceOut);
+ 
+   if (!def) {
+     auto type = ir::Type(ir::ScalarType::eF32)
+-      .addArrayDimension(util::popcnt(elementMask));
++      .addArrayDimension(arrayElements);
+ 
+     if (arraySize)
+       type.addArrayDimension(arraySize);
+ 
+-    auto builtIn = (sv == Sysval::eClipDistance)
++    auto builtIn = isClip
+       ? ir::BuiltIn::eClipDistance
+       : ir::BuiltIn::eCullDistance;
+ 
+@@ -1026,7 +1054,7 @@
+ 
+   /* Create mapping entries. We actually need to create one entry for each
+    * array element since the load/store logic may otherwise assume vectors. */
+-  uint32_t elementIndex = util::popcnt(util::bextract(elementMask, 0u, elementShift));
++  uint32_t elementIndex = firstElement + util::popcnt(util::bextract(elementMask, 0u, elementShift));
+ 
+   for (auto component : componentMask) {
+     auto& mapping = m_variables.emplace_back();
+--- a/src/dxvk/subprojects/dxbc-spirv/meson.build
++++ b/src/dxvk/subprojects/dxbc-spirv/meson.build
+@@ -1,7 +1,7 @@
+ project('dxbc-spirv', ['cpp'],
+   version         : '0.1.0',
+   meson_version   : '>= 1.0',
+-  default_options : [ 'cpp_std=c++17', 'warning_level=2', 'cpp_eh=none' ])
++  default_options : [ 'cpp_std=c++17', 'warning_level=2', 'cpp_eh=default' ])
+ 
+ sm3_files = files([
+   'sm3/sm3_types.cpp',
+--- a/src/dxvk/subprojects/dxbc-spirv/spirv/spirv_builder.cpp
++++ b/src/dxvk/subprojects/dxbc-spirv/spirv/spirv_builder.cpp
+@@ -1572,8 +1572,24 @@
+ 
+   emitDebugName(op.getDef(), id);
+ }
++
+ 
++uint32_t SpirvBuilder::emitSampleIndex(ir::SsaDef def) {
++  /* Images with eight samples may have only four on the device, see
++   * pickSampleCount in DXVK. There are never more than eight. */
++  const auto& type = m_builder.getOp(def).getType();
++  auto mask = type.getBaseType(0u).getBaseType() == ir::ScalarType::eI32 ? makeConstI32(3) : makeConstU32(3u);
++  auto id = allocId();
+ 
++  m_code.push_back(makeOpcodeToken(spv::OpBitwiseAnd, 5u));
++  m_code.push_back(getIdForType(type));
++  m_code.push_back(id);
++  m_code.push_back(getIdForDef(def));
++  m_code.push_back(mask);
++  return id;
++}
++
++
+ void SpirvBuilder::emitBufferStore(const ir::Op& op) {
+   /* Get op that loaded the descriptor, and the resource declaration */
+   const auto& descriptorOp = m_builder.getOpForOperand(op, 0u);
+@@ -1931,7 +1947,7 @@
+ 
+   if (sampleDef) {
+     imageOperands.flags |= spv::ImageOperandsSampleMask;
+-    imageOperands.sampleId = getIdForDef(sampleDef);
++    imageOperands.sampleId = emitSampleIndex(sampleDef);
+   }
+ 
+   auto offsetDef = ir::SsaDef(op.getOperand(5u));
+@@ -2341,7 +2357,7 @@
+ 
+   if (sampleDef) {
+     imageOperands.flags |= spv::ImageOperandsSampleMask;
+-    imageOperands.sampleId = getIdForDef(sampleDef);
++    imageOperands.sampleId = emitSampleIndex(sampleDef);
+   }
+ 
+   /* The coordinate merely acts as an offset and must be 0. */
+@@ -3905,6 +3921,14 @@
+     m_code.push_back(addressId);
+ 
+     ptrId = accessChainId;
++  }
++
++  /* The position or sample index, of which there are no more than one */
++  util::small_vector<uint32_t, 2u> args = { };
++
++  for (uint32_t i = 2u; i < op.getOperandCount(); i++) {
++    auto def = ir::SsaDef(op.getOperand(i));
++    args.push_back(extOp == GLSLstd450InterpolateAtSample ? emitSampleIndex(def) : getIdForDef(def));
+   }
+ 
+   /* Emit GLSL extended instruction */
+@@ -3917,8 +3941,8 @@
+   m_code.push_back(uint32_t(extOp));
+   m_code.push_back(ptrId);
+ 
+-  for (uint32_t i = 2u; i < op.getOperandCount(); i++)
+-    m_code.push_back(getIdForDef(ir::SsaDef(op.getOperand(i))));
++  for (auto arg : args)
++    m_code.push_back(arg);
+ 
+   emitDebugName(op.getDef(), id);
+ }
+@@ -4053,6 +4077,16 @@
+   pushOp(m_executionModes, spv::OpExecutionModeId, m_entryPointId,
+     spv::ExecutionModeLocalSizeId,
+     makeConstU32(x), makeConstU32(y), makeConstU32(z));
++
++  /* SPIRV-Cross clears workgroup memory with code that reads gl_WorkGroupSize,
++   * and declares that name only for a constant with this decoration. Without
++   * it Metal compiles no compute shader that has groupshared memory. */
++  std::array<uint32_t, 3u> size = { makeConstU32(x), makeConstU32(y), makeConstU32(z) };
++  uint32_t typeId = getIdForType(ir::BasicType(ir::ScalarType::eU32, 3u));
++  uint32_t id = allocId();
++
++  pushOp(m_declarations, spv::OpConstantComposite, typeId, id, size.at(0u), size.at(1u), size.at(2u));
++  pushOp(m_decorations, spv::OpDecorate, id, spv::DecorationBuiltIn, spv::BuiltInWorkgroupSize);
+ }
+ 
+ 
+--- a/src/dxvk/subprojects/dxbc-spirv/spirv/spirv_builder.h
++++ b/src/dxvk/subprojects/dxbc-spirv/spirv/spirv_builder.h
+@@ -218,6 +218,8 @@
+   void emitDescriptorLoad(const ir::Op& op);
+ 
+   void emitBufferLoad(const ir::Op& op);
++
++  uint32_t emitSampleIndex(ir::SsaDef def);
+ 
+   void emitBufferStore(const ir::Op& op);
+ 
+--- a/src/dxvk/subprojects/dxbc-spirv/util/util_debug.h
++++ b/src/dxvk/subprojects/dxbc-spirv/util/util_debug.h
+@@ -1,11 +1,19 @@
+ #pragma once
+ 
+-#ifndef NDEBUG
+-#include <cassert>
++#include <stdexcept>
++#include <string>
+ 
+-#define dxbc_spv_assert(cond) assert(cond)
+-#define dxbc_spv_unreachable(cond) assert(false)
+-#else
+-#define dxbc_spv_assert(cond) do { } while (0)
+-#define dxbc_spv_unreachable(cond) do { } while (0)
+-#endif
++namespace dxbc_spv::util {
++
++/** Reports a failed assertion. Shaders come from programs that may do
++ *  anything, so the caller has to be able to go on without the shader. */
++[[noreturn]] inline void assertionFailed(const char* what, const char* file, int line) {
++  throw std::logic_error(std::string(file) + ":" + std::to_string(line) + ": " + what);
++}
++
++}
++
++#define dxbc_spv_assert(cond) do { if (__builtin_expect(!(cond), 0)) \
++  ::dxbc_spv::util::assertionFailed(#cond, __FILE_NAME__, __LINE__); } while (0)
++#define dxbc_spv_unreachable(cond) \
++  ::dxbc_spv::util::assertionFailed("unreachable", __FILE_NAME__, __LINE__)

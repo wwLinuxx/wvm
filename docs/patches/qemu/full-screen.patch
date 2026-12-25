@@ -1,0 +1,421 @@
+--- a/src/qemu/ui/cocoa.m	2026-12-23 12:33:39
++++ b/src/qemu/ui/cocoa.m	2026-12-23 12:33:39
+@@ -107,7 +107,8 @@
+ static int left_command_key_enabled = 1;
+ static bool swap_opt_cmd;
+ 
+-static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
++static bool always_smooth; /* -display cocoa,zoom-interpolation=on */
++static NSMenuItem *fullScreenItem;
+ static NSTextField *pauseLabel;
+ 
+ static bool allow_events;
+@@ -218,6 +219,8 @@
+                opaque:(void *)opaque;
+ - (void) showFrame;
+ - (void) updateVisibility;
++- (void) place;
++- (BOOL) holdsPointer;
+ - (void) grabMouse;
+ - (void) ungrabMouse;
+ - (void) setFullGrab:(id)sender;
+@@ -231,7 +234,29 @@
+ @end
+ 
+ QemuCocoaView *cocoaView;
++
++/* All of the window, black. The picture of Windows lies in its middle and keeps its proportions, in full screen as well. */
++@interface WVMRoomView : NSView
++@end
++
++@implementation WVMRoomView
++- (BOOL) isOpaque
++{
++    return YES;
++}
+ 
++- (void) drawRect:(NSRect)rect
++{
++    [[NSColor blackColor] setFill];
++    NSRectFill(rect);
++}
++
++- (void) resizeSubviewsWithOldSize:(NSSize)old
++{
++    [cocoaView place];
++}
++@end
++
+ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEventRef cgEvent, void *userInfo)
+ {
+     QemuCocoaView *view = userInfo;
+@@ -419,7 +444,8 @@
+     // get CoreGraphic context
+     CGContextRef viewContextRef = [[NSGraphicsContext currentContext] CGContext];
+ 
+-    CGContextSetInterpolationQuality (viewContextRef, zoom_interpolation);
++    bool smooth = [self needsSmoothing];
++    CGContextSetInterpolationQuality(viewContextRef, smooth ? kCGInterpolationLow : kCGInterpolationNone);
+     CGContextSetShouldAntialias (viewContextRef, NO);
+ 
+     // draw screen bitmap directly to Core Graphics context
+@@ -461,13 +487,15 @@
+ 
+         [self getRectsBeingDrawn:&rectList count:&rectCount];
+         for (i = 0; i < rectCount; i++) {
+-            clipRect = rectList[i];
++            /* Smoothing mixes neighbours: draw some more than was asked for, macOS cuts it off. Else the edges of the parts show. */
++            NSRect part = smooth ? NSIntersectionRect(NSInsetRect(NSIntegralRect(rectList[i]), -2, -2), NSMakeRect(0, 0, w, h)) : rectList[i];
++            clipRect = part;
+             clipRect.origin.y = (float)h - (clipRect.origin.y + clipRect.size.height);
+             clipImageRef = CGImageCreateWithImageInRect(
+                                                         imageRef,
+                                                         clipRect
+                                                         );
+-            CGContextDrawImage (viewContextRef, cgrect(rectList[i]), clipImageRef);
++            CGContextDrawImage (viewContextRef, cgrect(part), clipImageRef);
+             CGImageRelease (clipImageRef);
+         }
+         CGImageRelease (imageRef);
+@@ -555,12 +583,51 @@
+         fit = value && !strcmp(value, "1");
+     }
+     return fit;
++}
++
++/* "Zoom To Fit" in the View menu: off shows one pixel of Windows as one of the screen, and less only if there is no room for that. */
++static bool zoom_to_fit = true;
++
++/* What the window offers to the picture. In full screen the camera of a MacBook is not part of it. */
++- (NSRect) room
++{
++    NSView *all = [self superview];
++    return all ? [all safeAreaRect] : [self frame];
++}
++
++/* In whole steps (1, 2 ...) each pixel of Windows is a square of pixels of the screen, and nothing gets blurred. In between, for example
++ * 1920 on 3600, copying pixels would make one column in eight half as wide as the others, and letters uneven. */
++- (BOOL) needsSmoothing
++{
++    CGFloat steps = [self frame].size.width * [[self window] backingScaleFactor] / screen.width;
++    return always_smooth || fabs(steps - round(steps)) > 0.0005;
++}
++
++- (void) place
++{
++    NSRect room = [self room];
++    CGFloat pixels = [[self window] backingScaleFactor] ?: 1;
++    NSSize size = [self fixAspectRatio:room.size];
++    NSSize own = NSMakeSize(screen.width / pixels, screen.height / pixels);
++
++    if (own.width <= room.size.width && own.height <= room.size.height &&
++        (!zoom_to_fit || (fit_window() && size.width - own.width < 16 && size.height - own.height < 16))) {
++        size = own;
++    } else if (fabs(size.width - room.size.width) < 1 && fabs(size.height - room.size.height) < 1) {
++        size = room.size; /* a window has whole points, the proportions of Windows seldom do */
++    }
++    NSRect frame = NSMakeRect(room.origin.x + (room.size.width - size.width) / 2, room.origin.y + (room.size.height - size.height) / 2,
++                              size.width, size.height);
++    frame.origin.x = round(frame.origin.x * pixels) / pixels;
++    frame.origin.y = round(frame.origin.y * pixels) / pixels;
++    [self setFrame:frame];
++    [self updateBounds];
++    [self setNeedsDisplay:YES];
+ }
+ 
+ - (void) sendWindowSize
+ {
+-    bool full = ([[self window] styleMask] & NSWindowStyleMaskFullScreen) != 0;
+-    NSSize size = full ? [self screenSafeAreaSize] : [self frame].size;
++    NSSize size = [self room].size;
+     CGFloat pixels = [[self window] backingScaleFactor];
+     char text[48];
+     if (fit_window()) {
+@@ -579,48 +646,30 @@
+     [self performSelector:@selector(sendWindowSize) withObject:nil afterDelay:0.3];
+ }
+ 
+-- (NSSize) screenSafeAreaSize
+-{
+-    NSSize size = [[[self window] screen] frame].size;
+-    NSEdgeInsets insets = [[[self window] screen] safeAreaInsets];
+-    size.width -= insets.left + insets.right;
+-    size.height -= insets.top + insets.bottom;
+-    return size;
+-}
+-
+ - (void) resizeWindow
+ {
+     ownResize++;
+-    if (fit_window()) {
+-        [[self window] setContentResizeIncrements:NSMakeSize(1, 1)]; /* and with that no fixed aspect ratio */
+-    } else {
+-        [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+-    }
+-
+-    if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+-        CGFloat width = screen.width / [[self window] backingScaleFactor];
+-        CGFloat height = screen.height / [[self window] backingScaleFactor];
+-
+-        [[self window] setContentSize:NSMakeSize(width, height)];
+-        [[self window] center];
+-    } else if ([[self window] styleMask] & NSWindowStyleMaskFullScreen) {
+-        [[self window] setContentSize:[self fixAspectRatio:[self screenSafeAreaSize]]];
+-        [[self window] center];
+-    } else {
++    if (!([[self window] styleMask] & NSWindowStyleMaskFullScreen)) { /* a full screen window belongs to macOS, only the picture in it moves */
++        if (fit_window()) {
++            [[self window] setContentResizeIncrements:NSMakeSize(1, 1)]; /* and with that no fixed aspect ratio */
++        } else {
++            [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
++        }
+         static BOOL sized;
+-        NSSize want = [self frame].size;
++        NSSize want = [self room].size;
+         if (!sized && screen.width >= 1600) {
+             NSSize room = [[[self window] screen] visibleFrame].size;
+             want = NSMakeSize(room.width * 0.92, (room.height - 40) * 0.92);
+         }
+         want = [self fixAspectRatio:want];
+-        if (fit_window()) {
+-            /* One pixel of Windows on one of the screen, unless Windows chose another size on its own. */
+-            CGFloat pixels = [[self window] backingScaleFactor];
+-            NSSize exact = NSMakeSize(screen.width / pixels, screen.height / pixels);
+-            if (fabs(exact.width - want.width) < 16 && fabs(exact.height - want.height) < 16) {
+-                want = exact;
+-            }
++        CGFloat pixels = [[self window] backingScaleFactor];
++        NSSize exact = NSMakeSize(screen.width / pixels, screen.height / pixels);
++        /* One pixel of Windows on one of the screen, unless Windows chose another size on its own. */
++        if (fit_window() && fabs(exact.width - want.width) < 16 && fabs(exact.height - want.height) < 16) {
++            want = exact;
++        } else if (!zoom_to_fit) {
++            NSSize most = [self fixAspectRatio:[[[self window] screen] visibleFrame].size];
++            want = exact.width < most.width ? exact : most;
+         }
+         [[self window] setContentSize:want];
+         if (!sized && screen.width >= 1600) {
+@@ -629,6 +678,7 @@
+             [self sendWindowSize];
+         }
+     }
++    [self place];
+     ownResize--;
+ }
+ 
+@@ -655,10 +705,9 @@
+         CGDirectDisplayID display = [[description objectForKey:@"NSScreenNumber"] unsignedIntValue];
+         NSSize screenSize = [[[self window] screen] frame].size;
+         CGSize screenPhysicalSize = CGDisplayScreenSize(display);
+-        bool isFullscreen = ([[self window] styleMask] & NSWindowStyleMaskFullScreen) != 0;
+         CVDisplayLinkRef displayLink;
+ 
+-        frameSize = isFullscreen ? [self screenSafeAreaSize] : [self frame].size;
++        frameSize = [self room].size;
+ 
+         if (!CVDisplayLinkCreateWithCGDisplay(display, &displayLink)) {
+             CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(displayLink);
+@@ -735,7 +784,6 @@
+         snprintf(text, sizeof(text), "screen %d %d", w, h);
+         tools_event(text);
+         [self resizeWindow];
+-        [self updateBounds];
+     }
+ 
+     // update screenBuffer
+@@ -764,7 +812,7 @@
+     [CATransaction setDisableActions:YES];
+     metalLayer.frame = [self bounds];
+     metalLayer.drawableSize = CGSizeMake(texture.width, texture.height);
+-    metalLayer.magnificationFilter = zoom_interpolation == kCGInterpolationNone ? kCAFilterNearest : kCAFilterLinear;
++    metalLayer.magnificationFilter = [self needsSmoothing] ? kCAFilterLinear : kCAFilterNearest;
+     metalLayer.hidden = NO;
+     [CATransaction commit];
+     id<CAMetalDrawable> drawable = [metalLayer nextDrawable];
+@@ -1113,6 +1161,18 @@
+             return true;
+         case NSEventTypeKeyDown:
+             keycode = cocoa_keycode_to_linux([event keyCode]);
++
++            /* Command-F belongs to the window, also while the pointer is over the picture. Windows has already got the Windows key and
++             * would open its menu when that goes up alone, so it gets a key in between that does nothing. */
++            if ([event keyCode] == kVK_ANSI_F && (modifiers & (NSEventModifierFlagCommand | NSEventModifierFlagShift |
++                NSEventModifierFlagControl | NSEventModifierFlagOption)) == NSEventModifierFlagCommand) {
++                if (qkbd_state_key_get(kbd, KEY_LEFTMETA) || qkbd_state_key_get(kbd, KEY_RIGHTMETA) ||
++                    qkbd_state_key_get(kbd, KEY_LEFTALT) || qkbd_state_key_get(kbd, KEY_RIGHTALT)) {
++                    qkbd_state_key_event(kbd, KEY_LEFTCTRL, true);
++                    qkbd_state_key_event(kbd, KEY_LEFTCTRL, false);
++                }
++                return false;
++            }
+ 
+             // forward command key combos to the host UI unless the mouse is grabbed
+             if (!isMouseGrabbed && ([event modifierFlags] & NSEventModifierFlagCommand)) {
+@@ -1213,13 +1273,14 @@
+ 
+     with_bql(^{
+         if (isAbsoluteEnabled) {
+-            CGFloat dx = (CGFloat)screen.width / [self frame].size.width;
+-            CGFloat dy = (CGFloat)screen.height / [self frame].size.height;
+-            NSPoint p = [event locationInWindow];
++            /* In pixels of Windows, see updateBounds. A drag may leave the picture; Windows then stays at its edge. */
++            NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++            CGFloat x = MIN(MAX(p.x, 0), screen.width);
++            CGFloat y = MIN(MAX(p.y, 0), screen.height);
+ 
+             /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x * dx, 0, screen.width);
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y * dy, 0, screen.height);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, x, 0, screen.width);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - y, 0, screen.height);
+         } else {
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
+@@ -1297,6 +1358,12 @@
+     [self handleMouseEvent:event button:INPUT_BUTTON_MIDDLE down:false];
+ }
+ 
++- (BOOL) holdsPointer
++{
++    NSPoint p = [self convertPoint:[[self window] mouseLocationOutsideOfEventStream] fromView:nil];
++    return !isAbsoluteEnabled || NSPointInRect(p, [self bounds]);
++}
++
+ - (void) grabMouse
+ {
+     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
+@@ -1409,6 +1476,8 @@
+     self = [super init];
+     if (self) {
+ 
++        zoom_to_fit = ![[NSUserDefaults standardUserDefaults] boolForKey:@"ActualSize"];
++
+         // create a view and add it to the window
+         /* Size in host points, not Retina pixels. Leave room for host chrome. */
+         NSSize available = [[NSScreen mainScreen] visibleFrame].size;
+@@ -1433,7 +1502,10 @@
+         [window setAcceptsMouseMovedEvents:YES];
+         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
+         [window setTitle:window_title()];
+-        [window setContentView:cocoaView];
++        WVMRoomView *room = [[[WVMRoomView alloc] initWithFrame:[cocoaView frame]] autorelease];
++        [room setWantsLayer:YES];
++        [room addSubview:cocoaView];
++        [window setContentView:room];
+         [window makeKeyAndOrderFront:self];
+         [window center];
+         [window setDelegate: self];
+@@ -1588,14 +1660,24 @@
+     tools_event("focus 1");
+ }
+ 
++- (void)windowWillEnterFullScreen:(NSNotification *)notification
++{
++    [[cocoaView window] setContentResizeIncrements:NSMakeSize(1, 1)]; /* no fixed proportions: the window has to fill the screen */
++}
++
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification
+ {
+-    [cocoaView grabMouse];
++    [fullScreenItem setTitle:@"Exit Full Screen"];
++    [cocoaView place];
++    if ([cocoaView holdsPointer]) {
++        [cocoaView grabMouse];
++    }
+     [cocoaView sendWindowSize];
+ }
+ 
+ - (void)windowDidExitFullScreen:(NSNotification *)notification
+ {
++    [fullScreenItem setTitle:@"Enter Full Screen"];
+     [cocoaView resizeWindow];
+     [cocoaView ungrabMouse];
+     [cocoaView sendWindowSize];
+@@ -1606,7 +1688,6 @@
+ 
+ - (void)windowDidResize:(NSNotification *)notification
+ {
+-    [cocoaView updateBounds];
+     [cocoaView updateUIInfo];
+     [cocoaView windowSizeChanged];
+ }
+@@ -1635,14 +1716,6 @@
+     return NO;
+ }
+ 
+-- (NSApplicationPresentationOptions) window:(NSWindow *)window
+-                                     willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions;
+-
+-{
+-    return (proposedOptions & ~(NSApplicationPresentationAutoHideDock | NSApplicationPresentationAutoHideMenuBar)) |
+-           NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+-}
+-
+ /*
+  * Called when QEMU goes into the background. Note that
+  * [-NSWindowDelegate windowDidResignKey:] is used here instead of
+@@ -1707,27 +1780,14 @@
+     [self openDocumentation: @"index.html"];
+ }
+ 
+-/* Stretches video to fit host monitor size */
+ - (void)zoomToFit:(id) sender
+ {
+-    NSWindowStyleMask styleMask = [[cocoaView window] styleMask] ^ NSWindowStyleMaskResizable;
+-
+-    [[cocoaView window] setStyleMask:styleMask];
+-    [sender setState:styleMask & NSWindowStyleMaskResizable ? NSControlStateValueOn : NSControlStateValueOff];
++    zoom_to_fit = !zoom_to_fit;
++    [[NSUserDefaults standardUserDefaults] setBool:!zoom_to_fit forKey:@"ActualSize"];
++    [sender setState:zoom_to_fit ? NSControlStateValueOn : NSControlStateValueOff];
+     [cocoaView resizeWindow];
+ }
+ 
+-- (void)toggleZoomInterpolation:(id) sender
+-{
+-    if (zoom_interpolation == kCGInterpolationNone) {
+-        zoom_interpolation = kCGInterpolationLow;
+-        [sender setState: NSControlStateValueOn];
+-    } else {
+-        zoom_interpolation = kCGInterpolationNone;
+-        [sender setState: NSControlStateValueOff];
+-    }
+-}
+-
+ /* Displays the console on the screen */
+ - (void)displayConsole:(id)sender
+ {
+@@ -2003,12 +2063,10 @@
+ 
+     // View menu
+     menu = [[NSMenu alloc] initWithTitle:@"View"];
+-    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"Enter Fullscreen" action:@selector(doToggleFullScreen:) keyEquivalent:@"f"] autorelease]]; // Fullscreen
++    fullScreenItem = [[NSMenuItem alloc] initWithTitle:@"Enter Full Screen" action:@selector(doToggleFullScreen:) keyEquivalent:@"f"];
++    [menu addItem: fullScreenItem];
+     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom To Fit" action:@selector(zoomToFit:) keyEquivalent:@""] autorelease];
+-    [menuItem setState: [[cocoaView window] styleMask] & NSWindowStyleMaskResizable ? NSControlStateValueOn : NSControlStateValueOff];
+-    [menu addItem: menuItem];
+-    menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom Interpolation" action:@selector(toggleZoomInterpolation:) keyEquivalent:@""] autorelease];
+-    [menuItem setState: zoom_interpolation == kCGInterpolationLow ? NSControlStateValueOn : NSControlStateValueOff];
++    [menuItem setState: zoom_to_fit ? NSControlStateValueOn : NSControlStateValueOff];
+     [menu addItem: menuItem];
+     menuItem = [[[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""] autorelease];
+     [menuItem setSubmenu:menu];
+@@ -2290,7 +2348,7 @@
+ 
+     dispatch_async(dispatch_get_main_queue(), ^{
+         NSRect rect = NSMakeRect(x, [cocoaView gscreen].height - y - h, w, h);
+-        [cocoaView setNeedsDisplayInRect:rect];
++        [cocoaView setNeedsDisplayInRect:NSInsetRect(rect, -1, -1)]; /* smoothing also changes the pixels next to it */
+     });
+ }
+ 
+@@ -2411,7 +2469,7 @@
+     }
+ 
+     if (opts->u.cocoa.has_zoom_interpolation && opts->u.cocoa.zoom_interpolation) {
+-        zoom_interpolation = kCGInterpolationLow;
++        always_smooth = true;
+     }
+ 
+     create_initial_menus();

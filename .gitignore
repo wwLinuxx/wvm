@@ -1,0 +1,40 @@
+# Build output: engine, QEMU, DXVK, the finished runtime, the test VM
+/.build/
+
+# The finished DMG, and parts of ChimeraVM that WVM does not use (docs/UPSTREAM.md says where they are)
+/*.dmg
+/_backup_modules/
+
+# Virtual machines and disk images never belong in the repository
+*.qcow2
+*.vhd
+*.vhdx
+*.vmdk
+*.iso
+uefi-vars.fd
+
+# macOS
+.DS_Store
+._*
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/extensions.json
+.idea/
+
+# Claude Code: skills are shared, local settings are not
+.claude/*
+!.claude/skills/
+
+# Local scratch
+/scratch/
+/tmp/
+*.log
+*.orig
+*.rej

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>WVM</string><key>CFBundleDisplayName</key><string>WVM</string>
+<key>CFBundleIdentifier</key><string>local.wwlinux.wvm</string><key>CFBundleExecutable</key><string>WVM</string>
+<key>CFBundleIconFile</key><string>WVM</string><key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string><key>CFBundleVersion</key><string>1</string>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>LSMinimumSystemVersion</key><string>27.0</string><key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+<key>NSHighResolutionCapable</key><true/><key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSHumanReadableCopyright</key><string>© 2026 wwlinux
+Contains QEMU (GPL 2), DXVK, MoltenVK and other free software. See Help &gt; Licences.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>WVM reads the disk image or ISO that you chose on this drive.</string>
+<key>NSNetworkVolumesUsageDescription</key><string>WVM reads the disk image or ISO that you chose on this drive.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>WVM reads the disk image or ISO that you chose in Downloads.</string>
+<key>NSDesktopFolderUsageDescription</key><string>WVM reads the disk image or ISO that you chose on the desktop.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>The VM uses the files that you chose in Documents.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Programs in a VM can reach devices in your network.</string>
+<key>UTExportedTypeDeclarations</key><array><dict>
+<key>UTTypeIdentifier</key><string>local.wwlinux.wvm.vm</string><key>UTTypeDescription</key><string>WVM virtual machine</string>
+<key>UTTypeConformsTo</key><array><string>public.data</string></array>
+<key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>wvm</string></array></dict>
+</dict></array>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>WVM virtual machine</string><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Owner</string>
+<key>CFBundleTypeIconFile</key><string>WVM</string><key>LSItemContentTypes</key><array><string>local.wwlinux.wvm.vm</string></array>
+</dict><dict>
+<key>CFBundleTypeName</key><string>Disk or ISO for a VM</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string>
+<key>CFBundleTypeExtensions</key><array><string>iso</string><string>vhd</string><string>vhdx</string><string>vmdk</string><string>vdi</string><string>qcow2</string></array>
+</dict></array>
+</dict></plist>

@@ -1,0 +1,142 @@
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu10.c
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu10.c
+@@ -4449,7 +4449,8 @@
+ }
+ 
+ static bool shader_infer_propagate_signature_from_consumer(
+-    SVGA3dDXShaderSignatureEntry *producer_signature, uint32_t producer_count,
++    SVGA3dDXShaderSignatureEntry *producer_signature,
++    const uint8_t *producer_types, uint32_t producer_count,
+     const SVGA3dDXShaderSignatureEntry *consumer_signature,
+     const uint8_t *consumer_types, uint32_t consumer_count,
+     uint32_t *pipeline_linked_component_mask)
+@@ -4518,6 +4519,15 @@
+             }
+         }
+ 
++        /* "An integer" is enough for a producer that knows less.  A producer
++         * that knows the sign keeps it, and the consumer follows.
++         */
++        if (inferred == SHADER_INFER_TYPE_INTEGER &&
++            (producer_types == NULL ||
++             !shader_infer_type_is_concrete(producer_types[i]))) {
++            inferred = SHADER_INFER_TYPE_UINT;
++        }
++
+         if (shader_infer_type_is_concrete(inferred)) {
+             output->componentType = inferred;
+             if (pipeline_linked_component_mask != NULL) {
+@@ -4535,12 +4545,24 @@
+     const VMSVGA3DD3D10ShaderInfo *consumer,
+     const ShaderTypeInference *consumer_state)
+ {
++    ShaderTypeInference producer_state;
++    const uint8_t *producer_types = NULL;
++
+     if (producer == NULL || consumer == NULL || consumer_state == NULL) {
+         return false;
++    }
++
++    /* Only "an integer" needs the producer's own view. */
++    if (memchr(consumer_state->input, SHADER_INFER_TYPE_INTEGER,
++               consumer->input_signature_count) != NULL) {
++        shader_infer_state_init(producer, &producer_state);
++        shader_infer_solve_state(producer, &producer_state);
++        producer_types = producer_state.output;
+     }
+ 
+     return shader_infer_propagate_signature_from_consumer(
+-        producer->output_signature, producer->output_signature_count,
++        producer->output_signature, producer_types,
++        producer->output_signature_count,
+         consumer->input_signature, consumer_state->input,
+         consumer->input_signature_count,
+         &producer->pipeline_linked_output_component_mask);
+@@ -4551,12 +4573,24 @@
+     const VMSVGA3DD3D10ShaderInfo *consumer,
+     const ShaderTypeInference *consumer_state)
+ {
++    ShaderTypeInference producer_state;
++    const uint8_t *producer_types = NULL;
++
+     if (producer == NULL || consumer == NULL || consumer_state == NULL) {
+         return false;
+     }
+ 
++    /* Only "an integer" needs the producer's own view. */
++    if (memchr(consumer_state->patch, SHADER_INFER_TYPE_INTEGER,
++               consumer->patch_signature_count) != NULL) {
++        shader_infer_state_init(producer, &producer_state);
++        shader_infer_solve_state(producer, &producer_state);
++        producer_types = producer_state.patch;
++    }
++
+     return shader_infer_propagate_signature_from_consumer(
+-        producer->patch_signature, producer->patch_signature_count,
++        producer->patch_signature, producer_types,
++        producer->patch_signature_count,
+         consumer->patch_signature, consumer_state->patch,
+         consumer->patch_signature_count,
+         &producer->pipeline_linked_patch_component_mask);
+@@ -4601,10 +4635,53 @@
+             if (pipeline_dependent) {
+                 info->pipeline_linked_patch_component_mask |= 1u << i;
+             }
++        }
++    }
++}
++
++static uint32_t shader_infer_settle_signature(
++    SVGA3dDXShaderSignatureEntry *signature, const uint8_t *types,
++    uint32_t count)
++{
++    uint32_t settled = 0;
++    uint32_t i;
++
++    for (i = 0; i < count; i++) {
++        if (signature[i].semanticName ==
++                SVGADX_SIGNATURE_SEMANTIC_NAME_UNDEFINED &&
++            signature[i].componentType ==
++                VMSVGA3D_D3D10_SHADER_COMPONENT_UNKNOWN &&
++            types[i] == SHADER_INFER_TYPE_INTEGER) {
++            signature[i].componentType =
++                VMSVGA3D_D3D10_SHADER_COMPONENT_UINT32;
++            settled |= 1u << i;
+         }
+     }
++
++    return settled;
+ }
+ 
++/* A varying that is surely an integer, but whose sign no instruction shows,
++ * becomes UINT32: its bits are the same either way.  Refusing the shader lost
++ * every draw made with it; all ClearType text of Direct2D has such an output.
++ * The next stage takes the type from this signature, so both sides agree.  The
++ * linkage masks make it a choice for this pipeline only: with another consumer
++ * the type is looked for again.
++ */
++static void shader_infer_settle_integers(VMSVGA3DD3D10ShaderInfo *info,
++                                         const ShaderTypeInference *state)
++{
++    info->pipeline_linked_input_component_mask |=
++        shader_infer_settle_signature(info->input_signature, state->input,
++                                      info->input_signature_count);
++    info->pipeline_linked_output_component_mask |=
++        shader_infer_settle_signature(info->output_signature, state->output,
++                                      info->output_signature_count);
++    info->pipeline_linked_patch_component_mask |=
++        shader_infer_settle_signature(info->patch_signature, state->patch,
++                                      info->patch_signature_count);
++}
++
+ VMSVGA3DD3D10Level vmsvga3d_d3d10_shader_resolve_component_types(
+     VMSVGA3DD3D10ShaderInfo *info)
+ {
+@@ -4628,6 +4705,7 @@
+     shader_infer_state_init(info, &state);
+     shader_infer_solve_state(info, &state);
+     shader_infer_apply(info, &state);
++    shader_infer_settle_integers(info, &state);
+ 
+     return level;
+ }

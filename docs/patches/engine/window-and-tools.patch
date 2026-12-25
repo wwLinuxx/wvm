@@ -1,0 +1,290 @@
+--- a/Source/vendor/qemu/ui/cocoa.m
++++ b/Source/vendor/qemu/ui/cocoa.m
+@@ -51,6 +51,7 @@
+ #include "qemu/module.h"
+ #include "qemu/error-report.h"
+ #include <Carbon/Carbon.h>
++#include <sys/un.h>
+ #include "hw/core/cpu.h"
+ 
+ #ifndef MAC_OS_VERSION_14_0
+@@ -194,6 +195,7 @@
+     BOOL isMouseGrabbed;
+     BOOL isAbsoluteEnabled;
+     CFMachPortRef eventsTap;
++    int ownResize; /* above zero while resizeWindow changes the window */
+     CGColorSpaceRef colorspace;
+     CALayer *cursorLayer;
+     CAMetalLayer *metalLayer;
+@@ -498,8 +500,69 @@
+     }
+ 
+     return fixed;
++}
++
++/* The helper of VMware Tools (src/vmtools) hears about the window in datagrams. It may be missing, slow or gone: nothing waits for it. */
++/* "WVM - name of the VM"; the name is UTF-8, which %s would not read as such. */
++static NSString *window_title(void)
++{
++    NSString *name = qemu_name ? [NSString stringWithUTF8String:qemu_name] : nil;
++    return name ? [@"WVM - " stringByAppendingString:name] : @"WVM";
++}
++
++static void tools_event(const char *text)
++{
++    static int fd = -2;
++    static struct sockaddr_un to = { .sun_family = AF_UNIX };
++    if (fd == -2) {
++        const char *path = getenv("WVM_TOOLS_EVENTS");
++        fd = -1;
++        if (path && strlen(path) < sizeof(to.sun_path)) {
++            pstrcpy(to.sun_path, sizeof(to.sun_path), path);
++            fd = socket(AF_UNIX, SOCK_DGRAM, 0);
++            if (fd >= 0) {
++                fcntl(fd, F_SETFD, FD_CLOEXEC);
++            }
++        }
++    }
++    if (fd >= 0) {
++        sendto(fd, text, strlen(text), MSG_DONTWAIT, (struct sockaddr *)&to, sizeof(to));
++    }
++}
++
++/* SCREEN=auto in settings.conf: Windows takes the size of the window, pixel for pixel. */
++static bool fit_window(void)
++{
++    static int fit = -1;
++    if (fit < 0) {
++        const char *value = getenv("WVM_FIT");
++        fit = value && !strcmp(value, "1");
++    }
++    return fit;
+ }
+ 
++- (void) sendWindowSize
++{
++    bool full = ([[self window] styleMask] & NSWindowStyleMaskFullScreen) != 0;
++    NSSize size = full ? [self screenSafeAreaSize] : [self frame].size;
++    CGFloat pixels = [[self window] backingScaleFactor];
++    char text[48];
++    if (fit_window()) {
++        snprintf(text, sizeof(text), "size %ld %ld", lround(size.width * pixels), lround(size.height * pixels));
++        tools_event(text);
++    }
++}
++
++/* The user or macOS changed the window. When Windows changes its resolution the window follows it, and that must not send a wish back. */
++- (void) windowSizeChanged
++{
++    if (!fit_window() || ownResize || [[self window] inLiveResize]) {
++        return;
++    }
++    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(sendWindowSize) object:nil];
++    [self performSelector:@selector(sendWindowSize) withObject:nil afterDelay:0.3];
++}
++
+ - (NSSize) screenSafeAreaSize
+ {
+     NSSize size = [[[self window] screen] frame].size;
+@@ -511,7 +574,12 @@
+ 
+ - (void) resizeWindow
+ {
+-    [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
++    ownResize++;
++    if (fit_window()) {
++        [[self window] setContentResizeIncrements:NSMakeSize(1, 1)]; /* and with that no fixed aspect ratio */
++    } else {
++        [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
++    }
+ 
+     if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+         CGFloat width = screen.width / [[self window] backingScaleFactor];
+@@ -529,12 +597,23 @@
+             NSSize room = [[[self window] screen] visibleFrame].size;
+             want = NSMakeSize(room.width * 0.92, (room.height - 40) * 0.92);
+         }
+-        [[self window] setContentSize:[self fixAspectRatio:want]];
++        want = [self fixAspectRatio:want];
++        if (fit_window()) {
++            /* One pixel of Windows on one of the screen, unless Windows chose another size on its own. */
++            CGFloat pixels = [[self window] backingScaleFactor];
++            NSSize exact = NSMakeSize(screen.width / pixels, screen.height / pixels);
++            if (fabs(exact.width - want.width) < 16 && fabs(exact.height - want.height) < 16) {
++                want = exact;
++            }
++        }
++        [[self window] setContentSize:want];
+         if (!sized && screen.width >= 1600) {
+             sized = YES;
+             [[self window] center];
++            [self sendWindowSize];
+         }
+     }
++    ownResize--;
+ }
+ 
+ - (void) updateBounds
+@@ -632,6 +711,9 @@
+         COCOA_DEBUG("switchSurface: new size %d x %d\n", w, h);
+         screen.width = w;
+         screen.height = h;
++        char text[48];
++        snprintf(text, sizeof(text), "screen %d %d", w, h);
++        tools_event(text);
+         [self resizeWindow];
+         [self updateBounds];
+     }
+@@ -1129,10 +1211,7 @@
+ {
+     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
+ 
+-    if (qemu_name)
+-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
+-    else
+-        [[self window] setTitle:@"QEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
++    [[self window] setTitle:[window_title() stringByAppendingString:@" (" UC_CTRL_KEY UC_ALT_KEY "G releases the mouse)"]];
+     [self hideCursor];
+     CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
+     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
+@@ -1142,10 +1221,7 @@
+ {
+     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
+ 
+-    if (qemu_name)
+-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
+-    else
+-        [[self window] setTitle:@"QEMU"];
++    [[self window] setTitle:window_title()];
+     [self unhideCursor];
+     CGAssociateMouseAndMouseCursorPosition(TRUE);
+     isMouseGrabbed = FALSE;
+@@ -1260,7 +1336,7 @@
+         }
+         [window setAcceptsMouseMovedEvents:YES];
+         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
+-        [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
++        [window setTitle:window_title()];
+         [window setContentView:cocoaView];
+         [window makeKeyAndOrderFront:self];
+         [window center];
+@@ -1333,23 +1409,37 @@
+ - (void)windowDidChangeBackingProperties:(NSNotification *)notification
+ {
+     [cocoaView updateUIInfo];
++    [cocoaView windowSizeChanged];
++}
++
++- (void)windowDidEndLiveResize:(NSNotification *)notification
++{
++    [cocoaView sendWindowSize];
++}
++
++- (void)windowDidBecomeKey:(NSNotification *)notification
++{
++    tools_event("focus 1");
+ }
+ 
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification
+ {
+     [cocoaView grabMouse];
++    [cocoaView sendWindowSize];
+ }
+ 
+ - (void)windowDidExitFullScreen:(NSNotification *)notification
+ {
+     [cocoaView resizeWindow];
+     [cocoaView ungrabMouse];
++    [cocoaView sendWindowSize];
+ }
+ 
+ - (void)windowDidResize:(NSNotification *)notification
+ {
+     [cocoaView updateBounds];
+     [cocoaView updateUIInfo];
++    [cocoaView windowSizeChanged];
+ }
+ 
+ /* Called when the user clicks on a window's close button */
+@@ -1382,6 +1472,7 @@
+ - (void) windowDidResignKey: (NSNotification *)aNotification
+ {
+     COCOA_DEBUG("%s\n", __func__);
++    tools_event("focus 0");
+     [cocoaView ungrabMouse];
+     [cocoaView raiseAllKeys];
+ }
+@@ -1621,7 +1712,7 @@
+     NSString *icon_path = [NSString stringWithUTF8String:icon_path_c];
+     g_free(icon_path_c);
+     NSImage *icon = [[NSImage alloc] initWithContentsOfFile:icon_path];
+-    NSString *version = @"QEMU emulator version " QEMU_FULL_VERSION;
++    NSString *version = @"WVM, based on QEMU emulator version " QEMU_FULL_VERSION;
+     NSString *copyright = @QEMU_COPYRIGHT;
+     NSDictionary *options;
+     if (icon) {
+@@ -1697,17 +1788,17 @@
+ 
+     // Application menu
+     menu = [[NSMenu alloc] initWithTitle:@""];
+-    [menu addItemWithTitle:@"About QEMU" action:@selector(do_about_menu_item:) keyEquivalent:@""]; // About QEMU
++    [menu addItemWithTitle:@"About WVM" action:@selector(do_about_menu_item:) keyEquivalent:@""]; // About WVM
+     [menu addItem:[NSMenuItem separatorItem]]; //Separator
+     menuItem = [menu addItemWithTitle:@"Services" action:nil keyEquivalent:@""];
+     [menuItem setSubmenu:[NSApp servicesMenu]];
+     [menu addItem:[NSMenuItem separatorItem]];
+-    [menu addItemWithTitle:@"Hide QEMU" action:@selector(hide:) keyEquivalent:@"h"]; //Hide QEMU
++    [menu addItemWithTitle:@"Hide WVM" action:@selector(hide:) keyEquivalent:@"h"]; //Hide WVM
+     menuItem = (NSMenuItem *)[menu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"]; // Hide Others
+     [menuItem setKeyEquivalentModifierMask:(NSEventModifierFlagOption|NSEventModifierFlagCommand)];
+     [menu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""]; // Show All
+     [menu addItem:[NSMenuItem separatorItem]]; //Separator
+-    [menu addItemWithTitle:@"Quit QEMU" action:@selector(terminate:) keyEquivalent:@"q"];
++    [menu addItemWithTitle:@"Quit WVM" action:@selector(terminate:) keyEquivalent:@"q"];
+     menuItem = [[NSMenuItem alloc] initWithTitle:@"Apple" action:nil keyEquivalent:@""];
+     [menuItem setSubmenu:menu];
+     [[NSApp mainMenu] addItem:menuItem];
+--- a/Source/VirtualIntelMac/VIMVMwareToolsController.h
++++ b/Source/VirtualIntelMac/VIMVMwareToolsController.h
+@@ -1,6 +1,12 @@
+ #import <AppKit/AppKit.h>
+ 
+ NS_ASSUME_NONNULL_BEGIN
++
++/** The Mac's clipboard, or a private one with the name in WVM_PASTEBOARD, so that tests leave the user's clipboard alone. */
++static inline NSPasteboard *WVMPasteboard(void) {
++    const char *name = getenv("WVM_PASTEBOARD");
++    return name && *name ? [NSPasteboard pasteboardWithName:@(name)] : NSPasteboard.generalPasteboard;
++}
+ 
+ typedef NS_ENUM(NSInteger, VIMFileTransferPhase) {
+     VIMFileTransferPhaseIdle = 0,
+--- a/Source/VirtualIntelMac/VIMVMwareToolsController.m
++++ b/Source/VirtualIntelMac/VIMVMwareToolsController.m
+@@ -1,7 +1,7 @@
+ #import "VIMVMwareToolsController.h"
+ #import "VIMHGFSServer.h"
+ #import "VIMWindowsPreferences.h"
+-#import "../Shared/vim-vmport-wire.h"
++#import "../shared/vim-vmport-wire.h"
+ 
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <dirent.h>
+@@ -3609,7 +3609,7 @@
+             return;
+         }
+ 
+-        NSPasteboard *pb = NSPasteboard.generalPasteboard;
++        NSPasteboard *pb = WVMPasteboard();
+         [pb clearContents];
+         NSPasteboardItem *item = [NSPasteboardItem new];
+         if (publishString) {
+@@ -4475,7 +4475,7 @@
+         return;
+     }
+ 
+-    NSPasteboard *pb = NSPasteboard.generalPasteboard;
++    NSPasteboard *pb = WVMPasteboard();
+     NSInteger changeCount = pb.changeCount;
+ 
+     os_unfair_lock_lock(&_propLock);

@@ -1,0 +1,249 @@
+#!/bin/zsh
+# start-vm VM_FOLDER [QEMU OPTIONS] : starts a Windows or Linux VM with the settings in its NAME.wvm. wvm and WVM.app run this.
+# The base image is never modified; everything the VM changes goes to the disk in "disk".
+RT="${0:A:h:h}"; emulate -R zsh -o extended_glob; unset LC_ALL; LC_CTYPE=UTF-8 # the same everywhere, whatever the person's shell does
+zmodload zsh/net/socket
+die() { print -r -- "ERROR: ${${1//[[:cntrl:]]/ }[1,600]}"; exit 1 } # one line for the log, which WVM.app shows
+[[ -n $1 ]] || die "Say which VM: start-vm VM_FOLDER"
+VM="${1:A}"; shift
+cd -- "$VM" 2>/dev/null || die "There is no folder $VM"
+BIN="$RT/WVM.app/Contents/MacOS/WVM"
+SOCK=cache/vm # monitor and QMP sockets, relative: a socket path has room for 103 bytes only
+
+SYSTEM=windows IMAGE="" INSTALL_CD=""
+RAM_MB=8192 CPU=6 CPU_MODEL=ultra9 ENGINE=hybrid GPU_3D=on NETWORK=nat BRIDGE="" PORTS="" SCREEN=auto FULLSCREEN=off SOUND=on DRIVER_CD=on
+CLIPBOARD=on SHARED_FOLDER="${VM:h}/Shared" SHARED_FOLDER2="" SHARED_FOLDER3="" CACHE_IMAGE=off
+DISK2="" DISK3="" DISK4="" DISK5="" MAC="" BOOT=disk HEADLESS=off PC_NAMES=off SECURE_BOOT=off TPM=off; unset CLOCK # its usual value depends on SYSTEM
+names=(SYSTEM IMAGE INSTALL_CD RAM_MB CPU CPU_MODEL ENGINE GPU_3D NETWORK BRIDGE PORTS SCREEN FULLSCREEN SOUND DRIVER_CD CLIPBOARD SHARED_FOLDER SHARED_FOLDER2 SHARED_FOLDER3
+  CACHE_IMAGE DISK2 DISK3 DISK4 DISK5 MAC BOOT CLOCK HEADLESS PC_NAMES SECURE_BOOT TPM)
+
+# The settings are read, not run: a VM may come from somebody else.
+file="${VM:t}.wvm"; [[ -f $file ]] || file=(*.wvm(N[1])); [[ -n $file ]] || file=config/settings.conf
+[[ -f $file && -r $file ]] || die "There is no settings file in $VM"
+# WVMKit (Settings.parse) reads the same lines the same way; tools/test-start-vm.sh compares the two.
+space=$'[[:space:]\u0085]'
+while IFS= read -r line || [[ -n $line ]]; do
+  [[ $line == (#b)${~space}#([A-Z0-9_]##)${~space}#=(*) ]] || continue
+  key=$match[1] value=$match[2]
+  (( ${names[(Ie)$key]} )) || continue
+  case $value in
+    \"*) value=${${value#\"}%%\"*} ;;
+    \'*) value=${${value#\'}%%\'*} ;;
+    *) value=${value%%${~space}*} ;;
+  esac
+  [[ $value == '$HOME/'* ]] && value=$HOME/${value#'$HOME/'}
+  typeset "$key=$value"
+done < $file
+for v in IMAGE INSTALL_CD DISK{2..5} SHARED_FOLDER{,2,3}; do # without "/" in front QEMU could take a name such as nbd:HOST for a server
+  [[ -z ${(P)v} || ${(P)v} == /* ]] || typeset "$v=$VM/${(P)v}"
+done
+
+# number NAME LOW HIGH : the setting is a number in this range; "08" becomes 8, which QEMU would read as octal.
+number() { [[ ${(P)1} == [0-9](#c1,9) ]] && (( 10#${(P)1} >= $2 && 10#${(P)1} <= $3 )) || die "$1 must be between $2 and $3 on this Mac (now: ${(P)1})"; typeset -g "$1=$(( 10#${(P)1} ))" }
+one_of() { (( ${@[(Ie)${(P)1}]} > 1 )) || die "$1 must be ${(j: or :)@[2,-1]} (now: ${(P)1})" }
+format() { case ${1:e:l} in qcow2|vhdx|vmdk|vdi) echo ${1:e:l} ;; vhd) echo vpc ;; img|raw) echo raw ;; esac }
+q() { print -r -- "${1//,/,,}" } # a path in an option of QEMU, where a comma ends the value
+
+# The interface of the Mac for NETWORK=bridged: the one that is set, or the one with the way to the internet, or with a VPN the first in use.
+find_bridge() {
+  local i text
+  if [[ -n $BRIDGE ]]; then
+    [[ $BRIDGE == [a-z0-9](#c1,15) ]] || die "BRIDGE must be the name of a network adapter of the Mac, such as en0 (now: $BRIDGE)"
+    ifconfig "$BRIDGE" > /dev/null 2>&1 || die "The network adapter $BRIDGE of the Mac is missing. Choose another one in the settings of the VM."
+    return
+  fi
+  BRIDGE=$(route -n get default 2>/dev/null | awk '$1 == "interface:" { print $2 }')
+  [[ $BRIDGE == en<-> ]] && return
+  for i in $(ifconfig -l); do
+    [[ $i == en<-> ]] || continue
+    text=$(ifconfig $i 2>/dev/null)
+    [[ $text == *"status: active"* && $text == *$'\tinet '* && $text != *$'\tinet 169.254.'* ]] && { BRIDGE=$i; return }
+  done
+  die "The Mac is not connected to a network. Connect it, or choose another network in the settings of the VM."
+}
+
+[[ -x "$BIN" ]] || die "WVM is not complete: $BIN is missing. Copy WVM.app to Applications again."
+# A second start would take the sockets and logs of the first away. In "cache" is the socket, or our own link to it (see below).
+s=$SOCK.sock; [[ ${s:A} == ($VM/cache|/private/tmp/wvm-tools.[^/]##)/vm.sock ]] && zsocket $s 2>/dev/null && { exec {REPLY}>&-; die "This VM is running already." }
+# WVM writes to these two. In a VM from somebody else a link could lead to any file of this Mac.
+[[ -L cache || -L logs ]] && die "\"cache\" and \"logs\" in $VM must be folders, not links."
+mkdir -p cache logs 2>/dev/null && [[ -w cache && -w logs ]] || die "WVM cannot write to $VM"
+rm -f -- cache/*(N@) logs/*(N@)
+rm -f -- cache/hvdbt.aot*(N) # up to 512 MB that WVM wrote here before, and does not read any more
+
+disks=(); for f in qcow2 vhdx vhd vmdk vdi img; do [[ -f disk/disk.$f ]] && disks+=(disk/disk.$f); done # the order of VM.disk in WVMKit
+(( $#disks < 2 )) || die "This VM has more than one first disk: ${(j:, :)disks}. Keep the one with your Windows in $VM/disk and move the others to another folder."
+disk=$disks[1]
+# A VM that was created without a disk has no folder "disk" and no image. A link that leads nowhere is a drive that is not connected.
+[[ -n $disk || ! -e disk && ! -L disk && -z $IMAGE ]] || die "The disk of the VM is missing in $VM/disk"
+[[ -f firmware/uefi-vars.fd ]] || die "The UEFI settings of the VM are missing: $VM/firmware/uefi-vars.fd"
+[[ -z "$IMAGE" || -f "$IMAGE" ]] || die "The base image is missing. Connect its drive: $IMAGE"
+one_of SYSTEM windows linux
+: ${CLOCK=$([[ $SYSTEM == linux ]] && echo utc || echo local)}
+number RAM_MB 2048 $(( $(sysctl -n hw.memsize) / 1048576 * 2 / 3 ))
+number CPU 1 $(sysctl -n hw.ncpu)
+one_of CPU_MODEL ultra9 i9; one_of ENGINE hybrid tcg; one_of NETWORK nat bridged host isolated off; one_of BOOT disk cd; one_of CLOCK local utc
+for v in GPU_3D FULLSCREEN SOUND DRIVER_CD CLIPBOARD CACHE_IMAGE HEADLESS PC_NAMES SECURE_BOOT TPM; do one_of $v on off; done
+fit=off TOOLS="$RT/bin/wvm-tools"
+[[ "$SCREEN" == auto ]] && { fit=on; SCREEN=$("$TOOLS" --window-size) }
+[[ "$SCREEN" == (#b)([0-9](#c3,4))x([0-9](#c3,4)) ]] && xres=$(( 10#$match[1] )) yres=$(( 10#$match[2] )) && (( xres >= 800 && xres <= 5120 && yres >= 600 && yres <= 2880 )) ||
+  die "SCREEN must be auto or a size from 800x600 to 5120x2880 (now: $SCREEN)"
+[[ -z $MAC || $MAC == [0-9a-fA-F](#c2)(:[0-9a-fA-F](#c2))(#c5) ]] || die "MAC must look like 52:54:00:12:34:56 (now: $MAC)"
+[[ -z $MAC ]] || (( (16#$MAC[1,2] & 1) == 0 )) || die "MAC must begin with an even number, such as 52 (now: $MAC)"
+
+# What Windows reads from the image also goes to the disk of the VM. The copy may take the space of the image, so not when little is left.
+free_gb=$(( $(df -k . | awk 'END { print $4 }') / 1048576 )) cache=$CACHE_IMAGE
+[[ -z "$IMAGE" || $disk != *.qcow2 ]] && cache=off
+[[ $cache == on ]] && (( free_gb < 60 )) && { cache=off; echo "CACHE_IMAGE is off for this run: only $free_gb GB free on the Mac" }
+
+# Windows has drivers for a SATA disk and an Intel network adapter. Linux has the virtio ones from its installer on, which are faster.
+# The network adapter keeps its place in the PC when disks or sound come and go: Linux names it after that place (enp0s16).
+if [[ $SYSTEM == linux ]]; then hd=virtio-blk-pci nic=virtio-net-pci,romfile=,addr=0x10; else hd=ide-hd nic=e1000e; fi
+sata() { [[ $hd == ide-hd ]] && print -r -- "$1" } # an option that only a SATA disk has
+# What the system deletes gives its space back to the Mac. For Windows that is tested with VHDX, the format of new disks.
+trim() { [[ $SYSTEM == linux || ${1:l} == *.vhdx ]] && print ,discard=unmap }
+
+# The GeForce card that comes nearest to the GPU of this Mac in 3DMark Steel Nomad. Points per core: measured for the M1 Max, M4 Pro, M4 Max
+# and the M5 family, estimated for the others. Points of the cards: medians of UL, November 2026; the limits lie between two of them.
+card() { # WVM_GPU="Apple M5 Max:40" for tests
+  local gpu=${WVM_GPU:-$(sysctl -n machdep.cpu.brand_string):$(ioreg -rc IOAccelerator -d 1 | awk '/"gpu-core-count"/ { print $NF; exit }')} each points limit name
+  case $gpu in
+    *M1*) each=55 ;; *M2*) each=65 ;; *M3*) each=75 ;; *M4\ (Max|Ultra)*) each=90 ;; *M4*) each=104 ;; *M<5->\ (Max|Ultra)*) each=104 ;; *) each=116 ;;
+  esac
+  points=$(( each * ${${(M)gpu%%<->}:-0} )); [[ $gpu == *Ultra* ]] && points=$(( points * 9 / 10 )) # two chips are not quite twice as fast
+  for limit name in 1627 3050 2137 3060 2591 4060 3040 "4060 Ti" 3379 5060 3716 "5060 Ti" 4228 4070 4983 "4070 SUPER" 5930 5070 6773 4080 7891 "5070 Ti" 9080 5080 11620 4090 999999 5090; do
+    (( points < limit )) && { print -r -- "NVIDIA GeForce RTX $name"; return }
+  done
+}
+
+# What the PC and its devices are called. With PC_NAMES=off the PC says that it is one of VMware, and the disk that it is one of QEMU.
+# Programs with a licence for one PC often look at the serial numbers of board and disk and at the processor: those are the same both ways.
+pc=(-smbios type=1,manufacturer=VMware,product="VMware Virtual Platform") ssd="" dvd=""
+if [[ $PC_NAMES == on ]]; then
+  # The texts of a PC that somebody built with this board. The BIOS is the newest one on the site of ASUS on 25 December 2026.
+  ssd=",model=SATA SSD,ver=1.0" dvd=",model=DVD-ROM,ver=1.0"
+  pc=(-smbios type=0,vendor="American Megatrends Inc.",version=3503,date=12/04/2026,release=35.3,uefi=on,vm=off
+    -smbios type=1,manufacturer=ASUS,product="System Product Name",version="System Version",sku=SKU,family="To be filled by O.E.M."
+    -smbios type=2,manufacturer="ASUSTeK COMPUTER INC.",product="ROG STRIX Z890-E GAMING WIFI",version="Rev 1.xx",asset="Default string",location="Default string"
+    -smbios type=3,manufacturer="Default string",version="Default string",asset="Default string",sku="Default string" -smbios type=17,manufacturer=Unknown
+    -machine "smbios-entry-point-type=64,x-oem-id=ALASKA,x-oem-table-id=A M I" # SMBIOS 3.8; the names in the ACPI tables
+    -smbios type=11,value="$(card)") # windows/pc-names.ps1 gives this name to the graphics adapter
+  export WVM_PLAIN_CPUID=1 # programs do not see the Hyper-V interface of the processor; the kernel of Windows does, for its clock
+fi
+
+extra=() system=()
+[[ -n $disk ]] && system=(-drive "id=system,if=none,format=$(format $disk)$([[ $disk == *.qcow2 ]] && echo ,l2-cache-size=16M),file=$disk,copy-on-read=$cache$(trim $disk)" -device "$hd$(sata ,bus=ahci0.0),drive=system,bootindex=1$(sata ",rotation_rate=1$ssd")")
+case "$NETWORK" in
+  nat|isolated) nd="user,id=n0${WVM_NET_OPTIONS:+,$WVM_NET_OPTIONS}"
+       taken=()
+       for p in ${=PORTS}; do
+         [[ $p == (#b)([0-9](#c1,9)):([0-9](#c1,9)) ]] && mac=$(( 10#$match[1] )) win=$(( 10#$match[2] )) && (( mac >= 1 && mac <= 65535 && win >= 1 && win <= 65535 )) ||
+           die "PORTS takes pairs such as 3390:3389 (Mac port, Windows port), separated by spaces, not $p"
+         (( mac >= 1024 )) || die "PORTS: macOS keeps the ports below 1024 for itself. Take a higher Mac port for $p, such as $(( mac + 8000 )):$win"
+         (( ${taken[(Ie)$mac]} )) && die "PORTS has the Mac port $mac twice."
+         lsof -t -nP -sTCP:LISTEN -iTCP@127.0.0.1:$mac > /dev/null 2>&1 && die "Another program or VM uses port $mac of the Mac. Choose another one in PORTS for $p"
+         taken+=($mac) nd+=",hostfwd=tcp:127.0.0.1:$mac-:$win"
+       done
+       [[ $NETWORK == isolated ]] && nd+=",restrict=on"
+       extra+=(-netdev "$nd" -device "$nic,id=net,netdev=n0${MAC:+,mac=$MAC}") ;;
+  bridged|host) # macOS connects these (vmnet): bridged gets its address from the router, host reaches only the Mac
+       # QEMU gives every VM the same MAC. On a real network each needs its own.
+       [[ -n $MAC ]] || { h=$(/sbin/md5 -q -s "$VM"); MAC=52:54:00:$h[1,2]:$h[3,4]:$h[5,6] }
+       nd=vmnet-$NETWORK,id=n0
+       [[ $NETWORK == bridged ]] && { find_bridge; nd+=,ifname=$BRIDGE }
+       extra+=(-netdev "$nd" -device "$nic,id=net,netdev=n0,mac=$MAC") ;;
+  off) extra+=(-nic none) ;;
+esac
+# A USB sound card: its driver in Windows has a queue. For the HDA card Windows keeps only 20 ms ready, and plays an old piece again when it is late.
+[[ $SOUND == on ]] && extra+=(-audiodev coreaudio,id=a0,out.frequency=48000,out.buffer-length=20000,out.buffer-count=50 -device usb-audio,bus=xhci.0,audiodev=a0,buffer=19200)
+[[ $SYSTEM == windows && $DRIVER_CD == on && -f drivers/VMware-tools-windows.iso ]] && extra+=(-drive id=cd0,if=none,media=cdrom,format=raw,readonly=on,file=drivers/VMware-tools-windows.iso -device "ide-cd,drive=cd0,bus=ide.1$dvd")
+# The CD drive; WVM changes the CD in it while Windows runs. The disk starts first, so an installed Windows starts even with the CD of Setup in.
+[[ -z "$INSTALL_CD" || -f "$INSTALL_CD" && -r "$INSTALL_CD" ]] || die "The ISO in the CD drive is missing. Connect its drive or take the CD out: $INSTALL_CD"
+extra+=(-drive "id=cd1,if=none,media=cdrom,readonly=on${INSTALL_CD:+,format=raw,file=$(q "$INSTALL_CD")}" -device "ide-cd,id=cd,drive=cd1,bus=ahci0.1,bootindex=$([[ $BOOT == cd ]] && echo 0 || echo 2)$dvd")
+if [[ -n "$INSTALL_CD" ]]; then
+  [[ $SYSTEM == windows && -f drivers/setup-answers.iso ]] && extra+=(-drive id=cd2,if=none,media=cdrom,format=raw,readonly=on,file=drivers/setup-answers.iso -device "ide-cd,drive=cd2,bus=ahci0.2$dvd")
+fi
+
+# More disks. Windows writes to them.
+port=(ide.0 ide.2 ide.3 ide.4) used=($disk) n=0
+for v in DISK2 DISK3 DISK4 DISK5; do
+  (( n++ )); d=${(P)v}; [[ -n $d ]] || continue
+  [[ -f $d ]] || die "A disk of the VM is missing. Connect its drive: $d"
+  f=$(format "$d"); [[ -n $f ]] || die "$v must be a qcow2, vhdx, vhd, vmdk, vdi, img or raw file, not $d"
+  [[ -r $d && -w $d ]] || die "$v cannot be written to: $d"
+  for u in $used; do [[ $d -ef $u ]] && die "$v is in this VM twice: $d"; done
+  used+=("$d")
+  extra+=(-drive "id=disk$((n + 1)),if=none,format=$f,file=$(q "$d")$(trim "$d")" -device "$hd,drive=disk$((n + 1))$(sata ",bus=$port[n],rotation_rate=1$ssd")")
+done
+
+export LC_HVDBT=$([[ $ENGINE == hybrid ]] && echo 1 || echo 0) LC_HVDBT_FAST_FLAGS=1 LC_HVDBT_FEX=0 ENGINE_TRACE=0
+# Linux starts the same small programs again and again. Translated once, their code is kept for this run; for Windows that gains nothing.
+[[ $SYSTEM == linux ]] && export LC_HVDBT_AOT_CACHE=memory
+export AERO_RUNTIME_DIR="$RT" VMVGA_LIBDIR="$RT/lib" DYLD_LIBRARY_PATH="$RT/lib"
+export VK_DRIVER_FILES="$RT/vulkan/MoltenVK_icd.json" VK_ICD_FILENAMES="$RT/vulkan/MoltenVK_icd.json"
+export DXVK_LOG_PATH="$VM/logs" DXVK_LOG_LEVEL=warn DXVK_PIPELINE_CACHE_FILE="$VM/cache/pipelines.cache" DXVK_CONFIG="dxvk.numCompilerThreads = 3"
+export DXVK_CHUNK_FREE_GRACE=1 DXVK_MVK_COMPLETION_FENCE=1 DXVK_MVK_STATIC_VERTEX_STRIDES=0 DXVK_FORCE_DEPTH_LOAD=1 DXVK_FORCE_COLOR_LOAD=1
+export DXVK_NO_COLOR_STORE_DISCARD=1
+
+# Both have the same instructions, those that the engine can run. Only the name that Windows sees differs.
+case $CPU_MODEL in
+  ultra9) model="model=198,stepping=2,model-id=Intel(R) Core(TM) Ultra 9 285K" ;;
+  i9) model="model=151,stepping=2,model-id=12th Gen Intel(R) Core(TM) i9-12900K" ;;
+esac
+[[ $PC_NAMES == on ]] && pc+=(-smbios "type=4,manufacturer=Intel(R) Corporation,version=${model#*model-id=},sock_pfx=CPU,max-speed=5700,current-speed=3700")
+cpu="Westmere,level=0xd,+sse4.2,+popcnt,+aes,+pclmulqdq,+vaes,+movbe,+xsave,+avx,+avx2,+f16c,+fma,+bmi1,+bmi2,+abm,+adx,+sha-ni,+avx-vnni,+3dnowprefetch,+x2apic,$model"
+# What Windows takes for Hyper-V. Without it the processor says that this is a VMware PC, and then Linux starts open-vm-tools by itself.
+# The engine sends interrupts between CPUs itself with the old APIC only. Windows with Hyper-V uses that one; Linux would take x2APIC.
+[[ $SYSTEM == linux ]] && cpu=${cpu/+x2apic/-x2apic} || cpu+=",hv_relaxed,hv_runtime,hv_time,hv_frequencies,hv_synic,hv_stimer,hv_stimer_direct,hv_vapic,hv_spinlocks=0x7f,hv_tlbflush"
+
+[[ $SYSTEM == linux ]] && extra+=(-object rng-builtin,id=rng -device virtio-rng-pci,rng=rng) # random numbers for keys during the first start
+
+# Clipboard, shared folder, screen size and clock: the Mac side of VMware Tools. It ends with the VM.
+share=() taken=()
+for d in "$SHARED_FOLDER" "$SHARED_FOLDER2" "$SHARED_FOLDER3"; do
+  [[ -n $d ]] || continue
+  mkdir -p -- "$d" 2>/dev/null || die "Cannot use the shared folder $d"
+  d=${d:A} name=${${d:t}//=/-} n=1; [[ -n $name ]] || name=Mac
+  while (( ${taken[(Ie)${name:l}]} )); do name="${${d:t}//=/-} $(( ++n ))"; done # Windows tells them apart by name
+  taken+=("${name:l}") share+=(--share "$name=$d")
+done
+channel=$(mktemp -d /tmp/wvm-tools.XXXXXX) && [[ -d $channel ]] || die "WVM cannot make a folder in /tmp. Is the disk of the Mac full?" # only this user can open it
+# ExFAT, FAT and some network drives have no sockets. Then they are in that folder, and links in "cache" lead to them.
+rm -f cache/try.sock
+if zsocket -l cache/try.sock 2>/dev/null; then exec {REPLY}>&-; rm -f cache/try.sock
+elif ln -sfh "$channel/vm.sock" $SOCK.sock && ln -sfh "$channel/vm.qmp" $SOCK.qmp; then SOCK=$channel/vm
+else rm -rf -- "${channel:?}"; die "WVM cannot make its sockets in $VM/cache"; fi 2>/dev/null
+[[ $HEADLESS == on ]] && fit=on share+=(--size ${xres}x$yres) # no window says it
+"$TOOLS" --socket "$channel" --pid $$ --clipboard $CLIPBOARD --fit $fit $share > logs/tools.log 2>&1 &!
+export VIM_VMPORT_SOCKET="$channel/vmport" WVM_TOOLS_EVENTS="$channel/events" WVM_FIT=$([[ $fit == on ]] && echo 1 || echo 0)
+
+# Secure Boot: another build of the firmware, which starts only signed systems, with the keys of Microsoft in the UEFI settings of this VM.
+# Only the firmware itself can write those, in a mode of the processor that Windows cannot enter (SMM).
+firmware=edk2-x86_64-code.fd
+if [[ $SECURE_BOOT == on ]]; then
+  firmware=edk2-x86_64-secure-code.fd
+  problem=$("$RT/bin/wvm" uefi-keys firmware/uefi-vars.fd "$RT/pc-bios/secure-boot" 2>&1) || die "Secure Boot: ${problem:-WVM cannot write to firmware/uefi-vars.fd}"
+  extra+=(-machine smm=on -global driver=cfi.pflash01,property=secure,value=on)
+fi
+# The TPM chip is a program of its own, which ends with QEMU. What it has to remember, such as the key of BitLocker, is in firmware/tpm.
+if [[ $TPM == on ]]; then
+  [[ ! -L firmware/tpm ]] && mkdir -p firmware/tpm 2>/dev/null && [[ -w firmware/tpm ]] || die "TPM: WVM cannot write to $VM/firmware/tpm"
+  "$RT/bin/swtpm" socket --tpm2 --tpmstate dir=firmware/tpm,mode=0600 --ctrl type=unixio,path="$channel/tpm" --terminate --log file=logs/tpm.log,level=1 > /dev/null 2>&1 &!
+  zmodload zsh/zselect; for (( n = 0; n < 250; n++ )); do [[ -S $channel/tpm ]] && break; zselect -t 2; done
+  [[ -S $channel/tpm ]] || die "The TPM chip of the VM does not start. ${$(tail -n 1 logs/tpm.log 2>/dev/null):-See logs/tpm.log}"
+  extra+=(-chardev "socket,id=tpm,path=$channel/tpm" -tpmdev emulator,id=tpm0,chardev=tpm -device tpm-crb,tpmdev=tpm0)
+fi
+
+exec "$BIN" \
+  -name "guest=$(q "${VM:t}")" -L "$RT/pc-bios" \
+  -machine q35,hpet=off,vmport=on -accel tcg,tb-size=2048,thread=multi -cpu "$cpu" \
+  -smp $CPU,sockets=1,cores=$CPU,threads=1 -m $RAM_MB -rtc base=${CLOCK/local/localtime} -nodefaults \
+  $pc \
+  -drive if=pflash,format=raw,readonly=on,file="$(q "$RT")/pc-bios/$firmware" \
+  -drive if=pflash,format=raw,file=firmware/uefi-vars.fd \
+  -device ahci,id=ahci0 \
+  $system \
+  -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
+  -vga none -device vmware-svga,vgpu=11,vgamem_mb=256,3d=$GPU_3D,xres=$xres,yres=$yres \
+  $extra -monitor unix:"$SOCK.sock",server,nowait -qmp unix:"$SOCK.qmp",server,nowait \
+  -display ${WVM_DISPLAY:-$([[ $HEADLESS == on ]] && echo none || echo cocoa,zoom-to-fit=on,full-screen=$FULLSCREEN)} "$@" 2> >(tee logs/engine.log >&2; rm -rf -- "${channel:?}") # tee ends with the VM, also after a crash

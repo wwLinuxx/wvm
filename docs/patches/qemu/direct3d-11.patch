@@ -1,0 +1,858 @@
+--- a/src/qemu/hw/display/vmsvga3d/include/vmware_vga_dxvk.h
++++ b/src/qemu/hw/display/vmsvga3d/include/vmware_vga_dxvk.h
+@@ -112,6 +112,8 @@
+ bool vmsvga3d_dxvk_ready(const VMSVGA3DDxvk *dxvk);
+ /* vGPU10/DX is an optional upgrade and is never attempted before D3D9. */
+ bool vmsvga3d_dxvk_d3d11_ready(const VMSVGA3DDxvk *dxvk);
++/* The GPU has given up one of the devices: nothing is drawn any more. */
++bool vmsvga3d_dxvk_lost(const VMSVGA3DDxvk *dxvk);
+ void vmsvga3d_dxvk_d3d11_flush(VMSVGA3DDxvk *dxvk);
+ /* Intersect a legacy VMware format-op mask with the live D3D9 adapter. */
+ uint32_t vmsvga3d_dxvk_d3d9_qualify_format_caps(
+@@ -232,6 +234,10 @@
+     const VMSVGA3DDxvkSurface *surface);
+ void vmsvga3d_dxvk_d3d11_surface_set_gpu_dirty(
+     VMSVGA3DDxvkSurface *surface, bool dirty);
++/* Reads an image that only the GPU has, even after the device was lost. */
++bool vmsvga3d_dxvk_d3d11_surface_rescue(
++    VMSVGA3DDxvkSurface *surface, uint32_t slice, uint32_t level,
++    uint32_t width, uint32_t height, void *data, uint32_t pitch);
+ bool vmsvga3d_dxvk_d3d11_surface_subresource_gpu_dirty(
+     const VMSVGA3DDxvkSurface *surface, uint32_t subresource);
+ void vmsvga3d_dxvk_d3d11_surface_set_subresource_gpu_dirty(
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga.c
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga.c
+@@ -621,6 +621,8 @@
+     uint64_t cb_queue_sequence;
+     uint64_t cb_queue_submitted;
+     uint64_t cb_queue_executed;
++    int64_t gpu_lost_since;
++    uint32_t gpu_lost_count;
+     uint64_t cb_queue_bytes;
+     uint64_t cb_queue_drains;
+     struct vmsvga_perf_counters_s perf;
+@@ -8830,8 +8832,10 @@
+         qatomic_set(&s->render_thread_busy, true);
+         t0 = g_get_monotonic_time();
+ 
++        bounce_bql = vmsvga3d_gpu_recover_due(s);
++
+         /* 1. Service queued Command Buffers first (preserves cb-before-fifo). */
+-        if (s->cb_queue_count != 0 && !s->cb_bh_running) {
++        if (!bounce_bql && s->cb_queue_count != 0 && !s->cb_bh_running) {
+             uint32_t buffers = 0;
+             uint64_t bytes = 0;
+ 
+@@ -8978,6 +8982,7 @@
+ 
+     vmsvga_render_lock_quiesce(s);
+     vmsvga_render_splice_incoming_cbs(s);
++    vmsvga3d_gpu_recover(s);
+ 
+     if (s->cb_queue_count != 0 && !s->cb_bh_running) {
+         struct vmsvga_command_buffer_work_s *work =
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_3d.c
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_3d.c
+@@ -219,6 +219,7 @@
+     bool viewport_valid;
+     bool scissor_valid;
+     bool z_range_valid;
++    bool gpu_lost;
+ } VMSVGA3DContext;
+ 
+ /* VMVGA smart replay: bumped by every SVGA3D command that is not a plain
+@@ -497,6 +498,7 @@
+     uint64_t cs_uav_modified[(SVGA3D_DX11_1_MAX_UAVIEWS + 63u) / 64u];
+     SVGADXContextMobFormat shadow;
+     VMSVGA3DDXCOTable cotables[SVGA_COTABLE_MAX];
++    bool gpu_lost;
+ } VMSVGA3DDXContext;
+ 
+ #define VMSVGA3D_MAX_MIP_LEVELS 16
+@@ -3578,6 +3580,8 @@
+     g_setenv("DXVK_CHUNK_FREE_GRACE", "1", false);
+     g_setenv("DXVK_HOLD_EMPTY_CHUNKS", "1", false);
+     g_setenv("DXVK_MVK_COMPLETION_FENCE", "1", false);
++    /* An error of one command buffer must not end all drawing. */
++    g_setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", false);
+     g_setenv("DXVK_FORCE_DEPTH_LOAD", "1", false);
+     g_setenv("DXVK_FORCE_COLOR_LOAD", "1", false);
+     g_setenv("DXVK_NO_COLOR_STORE_DISCARD", "1", false);
+@@ -3662,8 +3666,141 @@
+     vmsvga3d_dxvk_destroy(s->dxvk);
+ 
+     s->dxvk = NULL;
++}
++
++static void vmsvga3d_dx_context_renew(struct vmsvga_state_s *s, uint32_t cid);
++static bool vmsvga3d_gb_surface_transfer_live(struct vmsvga_state_s *s,
++                                              uint32_t sid, bool readback);
++
++typedef struct vmsvga3d_rescued_image_s {
++    uint32_t sid;
++    uint32_t subresource;
++    uint8_t *data;
++} VMSVGA3DRescuedImage;
++
++/* Pictures that only the GPU has, such as the desktop as Windows last drew it. */
++static GArray *vmsvga3d_rescue_images(struct vmsvga3d_state_s *state)
++{
++    GArray *images = g_array_new(false, false, sizeof(VMSVGA3DRescuedImage));
++    uint32_t sid;
++
++    for (sid = 0; sid < SVGA3D_MAX_SURFACE_IDS; sid++) {
++        VMSVGA3DSurface *surface = state->surfaces[sid];
++        uint32_t levels;
++        uint32_t i;
++
++        if (surface == NULL || surface->mips == NULL ||
++            surface->format == SVGA3D_BUFFER || surface->array_elements == 0) {
++            continue;
++        }
++        levels = MAX(surface->mip_count / surface->array_elements, 1u);
++        for (i = 0; i < surface->mip_count; i++) {
++            VMSVGA3DSurfaceImage *image = &surface->mips[i];
++            VMSVGA3DRescuedImage rescued = { sid, i, NULL };
++
++            if (!vmsvga3d_dxvk_d3d11_surface_subresource_gpu_dirty(
++                    surface->dxvk_surface, i) ||
++                image->size.depth != 1 ||
++                (uint64_t)image->pitch * image->size.height !=
++                    image->data_size) {
++                continue;
++            }
++            rescued.data = g_try_malloc(image->data_size);
++            if (rescued.data != NULL &&
++                vmsvga3d_dxvk_d3d11_surface_rescue(
++                    surface->dxvk_surface, i / levels, i % levels,
++                    image->size.width, image->size.height, rescued.data,
++                    image->pitch)) {
++                g_array_append_val(images, rescued);
++            } else {
++                g_free(rescued.data);
++            }
++        }
++    }
++    return images;
++}
++
++/* No more than five times a minute, in case that the GPU stays away. */
++static bool vmsvga3d_gpu_recover_due(struct vmsvga_state_s *s)
++{
++    return vmsvga3d_dxvk_lost(s->dxvk) &&
++           (s->gpu_lost_count < 5 ||
++            g_get_monotonic_time() - s->gpu_lost_since > 60 * G_USEC_PER_SEC);
+ }
+ 
++/*
++ * A program can make the GPU hang with a shader that never ends.  macOS then
++ * stops the work and refuses everything else from the same device.  Windows on
++ * a real computer resets the graphics card at that point, programs get "device
++ * removed" and draw again.  Here a new device is made, and the next command
++ * buffer of each context reports an error.  The driver in the guest then tells
++ * the program behind it the same, the one that draws the desktop included.
++ * The BQL is held and the render thread waits.
++ */
++static void vmsvga3d_gpu_recover(struct vmsvga_state_s *s)
++{
++    uint32_t screen_target = SVGA3D_INVALID_ID;
++    int64_t now = g_get_monotonic_time();
++    GArray *images = NULL;
++    uint32_t rescued = 0;
++    uint32_t i;
++
++    if (!vmsvga3d_gpu_recover_due(s)) {
++        return;
++    }
++    if (now - s->gpu_lost_since > 60 * G_USEC_PER_SEC) {
++        s->gpu_lost_since = now;
++        s->gpu_lost_count = 0;
++    }
++    s->gpu_lost_count++;
++
++    if (s->screen_direct_active) {
++        (void)vmsvga_screen_direct_detach(s, "gpu-lost");
++    }
++    if (s->svga3d != NULL) {
++        screen_target = s->svga3d->active_screen_target_sid;
++        images = vmsvga3d_rescue_images(s->svga3d);
++        rescued = images->len;
++    }
++    vmsvga3d_renderer_unrealize(s);
++    vmsvga3d_renderer_realize(s);
++    if (s->svga3d != NULL) {
++        s->svga3d->active_screen_target_sid = screen_target;
++        for (i = 0; i < SVGA3D_MAX_CONTEXT_IDS; i++) {
++            if (s->svga3d->contexts[i] != NULL) {
++                s->svga3d->contexts[i]->legacy_full_replay = true;
++                s->svga3d->contexts[i]->gpu_lost = true;
++            }
++            if (s->svga3d->dx_contexts[i] != NULL) {
++                vmsvga3d_dx_context_renew(s, i);
++                s->svga3d->dx_contexts[i]->gpu_lost = true;
++            }
++        }
++        /* What a program draws with the CPU, such as the text in a window, is
++         * in the memory of the guest as well: take it from there. */
++        for (i = 0; i < SVGA3D_MAX_SURFACE_IDS; i++) {
++            if (s->svga3d->surfaces[i] != NULL &&
++                !s->svga3d->surfaces[i]->d3d11_host_shadow_ahead_of_mob) {
++                (void)vmsvga3d_gb_surface_transfer_live(s, i, false);
++            }
++        }
++        for (i = 0; i < images->len; i++) {
++            VMSVGA3DRescuedImage *image =
++                &g_array_index(images, VMSVGA3DRescuedImage, i);
++            VMSVGA3DSurfaceImage *target =
++                &s->svga3d->surfaces[image->sid]->mips[image->subresource];
++
++            g_free(target->data);
++            target->data = image->data;
++        }
++        g_array_free(images, true);
++    }
++    fprintf(stderr,
++            "vmsvga3d: the GPU was lost, new device after %d ms, "
++            "%u pictures kept\n",
++            (int)((g_get_monotonic_time() - now) / 1000), rescued);
++}
++
+ static void vmsvga3d_reset(struct vmsvga_state_s *s)
+ {
+     struct vmsvga3d_state_s *state = s->svga3d;
+@@ -13481,6 +13618,57 @@
+     }
+ 
+     return SVGA_CB_MAX_SIZE;
++}
++
++/* True once for each context that existed when the GPU was lost, see
++ * vmsvga3d_gpu_recover(). */
++static bool vmsvga3d_gpu_lost_report(struct vmsvga_state_s *s,
++                                     uint32_t dx_context,
++                                     struct vmsvga_command_buffer_work_s *work)
++{
++    VMSVGA3DDXContext *dx = vmsvga3d_dx_context(s, dx_context);
++    uint32_t offset = work->header.offset;
++
++    if (s->gpu_lost_count == 0) {
++        return false;
++    }
++    if (dx != NULL) {
++        bool lost = dx->gpu_lost;
++
++        dx->gpu_lost = false;
++        return lost;
++    }
++
++    /* Direct3D 9: the context is the first word of its commands. */
++    while (work->commands != NULL && work->header.length >= 12 &&
++           offset <= work->header.length - 12) {
++        uint32_t words[3];
++        VMSVGA3DContext *context;
++
++        memcpy(words, work->commands + offset, sizeof(words));
++        switch (le32_to_cpu(words[0])) {
++        case SVGA_3D_CMD_SETRENDERSTATE:
++        case SVGA_3D_CMD_SETRENDERTARGET:
++        case SVGA_3D_CMD_SETTEXTURESTATE:
++        case SVGA_3D_CMD_SETVIEWPORT:
++        case SVGA_3D_CMD_CLEAR:
++        case SVGA_3D_CMD_SET_SHADER:
++        case SVGA_3D_CMD_SET_SHADER_CONST:
++        case SVGA_3D_CMD_DRAW_PRIMITIVES:
++            context = vmsvga3d_context(s, le32_to_cpu(words[2]));
++            if (context == NULL || !context->gpu_lost) {
++                return false;
++            }
++            context->gpu_lost = false;
++            return true;
++        }
++        if (le32_to_cpu(words[0]) < SVGA_3D_CMD_BASE ||
++            le32_to_cpu(words[1]) > work->header.length - offset - 8) {
++            break;
++        }
++        offset += 8 + le32_to_cpu(words[1]);
++    }
++    return false;
+ }
+ 
+ static bool vmsvga3d_command_buffer_execute_work(
+@@ -13530,10 +13718,16 @@
+     /* COMMAND_BUFFERS_2 carries the normal SVGA command stream.  The
+      * DX_CONTEXT flag supplies metadata for DX commands in that stream; it
+      * does not select a different command encoding. */
+-    status = vmsvga_command_buffer_process(
+-        s, dx_context,
+-        work->commands != NULL ? work->commands + work->header.offset : NULL,
+-        work->header.length - work->header.offset, &local_offset, &bql_defer);
++    if (vmsvga3d_gpu_lost_report(s, dx_context, work)) {
++        status = SVGA_CB_STATUS_COMMAND_ERROR;
++    } else {
++        status = vmsvga_command_buffer_process(
++            s, dx_context,
++            work->commands != NULL ? work->commands + work->header.offset
++                                   : NULL,
++            work->header.length - work->header.offset, &local_offset,
++            &bql_defer);
++    }
+     processed = work->header.offset + local_offset;
+ 
+     if (bql_defer) {
+@@ -13607,6 +13801,9 @@
+     if (s == NULL || s->cb_bh_running) {
+         return;
+     }
++    if (!s->render_thread_started) {
++        vmsvga3d_gpu_recover(s);
++    }
+ 
+     s->cb_bh_running = true;
+     while (buffers < VMSVGA_CB_BH_MAX_BUFFERS) {
+@@ -21580,6 +21777,23 @@
+                 : "UNKNOWN",
+             cmd, dx_context, fifo_start);
+         vmsvga3d_fifo_release_payload(s, payload);
++        /*
++         * An error makes Windows reset the driver, and every program loses
++         * its graphics device.  Something that the Mac cannot do should only
++         * be missing from the picture.
++         */
++        if (vmsvga3d_dxvk_d3d11_ready(s->dxvk)) {
++            static unsigned int skipped;
++
++            if (skipped < 100) {
++                const VMSVGA3DCommandInfo *info = vmsvga3d_command_info(cmd);
++
++                skipped++;
++                fprintf(stderr, "vmsvga3d: skipped %s (%u)\n",
++                        info != NULL ? info->name : "unknown command", cmd);
++            }
++            return true;
++        }
+         vmsvga3d_fifo_rewind(s, len, fifo_start);
+         return true;
+     }
+@@ -22653,8 +22867,7 @@
+     }
+ }
+ 
+-static uint32_t vmsvga3d_get_devcap(struct vmsvga_state_s *s,
+-                                      uint32_t index)
++static uint32_t vmsvga3d_get_devcap(struct vmsvga_state_s *s, uint32_t index)
+ {
+     SVGA3dSurfaceFormat format;
+     VMSVGA3DD3D10Format dx_format;
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_dxvk.c
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_dxvk.c
+@@ -599,6 +599,7 @@
+ #define VMSVGA3D_DXVK_IDIRECT3D9_CHECK_DEPTH_STENCIL_MATCH 12u
+ #define VMSVGA3D_DXVK_IDIRECT3D9_CREATE_DEVICE 16u
+ #define VMSVGA3D_DXVK_IDIRECT3DDEVICE9_RELEASE 2u
++#define VMSVGA3D_DXVK_IDIRECT3DDEVICE9_TEST_COOPERATIVE_LEVEL 3u
+ #define VMSVGA3D_DXVK_IDIRECT3DDEVICE9_CREATE_TEXTURE 23u
+ #define VMSVGA3D_DXVK_IDIRECT3DDEVICE9_CREATE_VOLUME_TEXTURE 24u
+ #define VMSVGA3D_DXVK_IDIRECT3DDEVICE9_CREATE_CUBE_TEXTURE 25u
+@@ -726,6 +727,7 @@
+ #define VMSVGA3D_DXVK_ID3D11DEVICE_CHECK_FORMAT_SUPPORT 29u
+ #define VMSVGA3D_DXVK_ID3D11DEVICE_CHECK_MULTISAMPLE_QUALITY_LEVELS 30u
+ #define VMSVGA3D_DXVK_ID3D11DEVICE_CHECK_FEATURE_SUPPORT 33u
++#define VMSVGA3D_DXVK_ID3D11DEVICE_GET_DEVICE_REMOVED_REASON 39u
+ 
+ #define VMSVGA3D_DXVK_D3D11_FEATURE_D3D11_OPTIONS 5u
+ #define VMSVGA3D_DXVK_ID3D11DEVICE1_CREATE_BLEND_STATE1 45u
+@@ -3529,6 +3531,33 @@
+     return dxvk != NULL && dxvk->ready && dxvk->d3d11_ready;
+ }
+ 
++bool vmsvga3d_dxvk_lost(const VMSVGA3DDxvk *dxvk)
++{
++#if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
++    int32_t (*status)(void *device) = NULL;
++
++    if (!vmsvga3d_dxvk_ready(dxvk)) {
++        return false;
++    }
++    if (dxvk->d3d11_ready &&
++        vmsvga3d_dxvk_get_method(
++            dxvk->d3d11_device,
++            VMSVGA3D_DXVK_ID3D11DEVICE_GET_DEVICE_REMOVED_REASON, &status,
++            sizeof(status)) &&
++        status(dxvk->d3d11_device) != 0) {
++        return true;
++    }
++    return vmsvga3d_dxvk_get_method(
++               dxvk->d3d9_device,
++               VMSVGA3D_DXVK_IDIRECT3DDEVICE9_TEST_COOPERATIVE_LEVEL, &status,
++               sizeof(status)) &&
++           status(dxvk->d3d9_device) == (int32_t)0x88760874; /* DEVICEHUNG */
++#else
++    (void)dxvk;
++    return false;
++#endif
++}
++
+ static VMSVGA3DDxvkView *vmsvga3d_dxvk_d3d11_view_find(
+     VMSVGA3DDxvk *dxvk, VMSVGA3DDxvkViewKind kind, uint32_t cid,
+     uint32_t view_id, VMSVGA3DDxvkView ***link_out)
+@@ -5217,6 +5246,19 @@
+           }
+           result = create_texture2d(dxvk->d3d11_device, &native, create_data,
+                                     &resource);
++          /*
++           * The guest assumes that it can render to every colour format, but
++           * Metal cannot do that with B4G4R4A4.  Shaders can still read it.
++           */
++          if (!vmsvga3d_dxvk_succeeded(result) &&
++              (native.bind_flags & VMSVGA3D_DXVK_D3D11_BIND_RENDER_TARGET) &&
++              (native.bind_flags & VMSVGA3D_DXVK_D3D11_BIND_SHADER_RESOURCE)) {
++              native.bind_flags = VMSVGA3D_DXVK_D3D11_BIND_SHADER_RESOURCE;
++              native.misc_flags = 0;
++              resource = NULL;
++              result = create_texture2d(dxvk->d3d11_device, &native,
++                                        create_data, &resource);
++          }
+           break;
+       }
+     case VMSVGA3D_DXVK_D3D11_RESOURCE_DIMENSION_TEXTURE3D: {
+@@ -5424,6 +5466,14 @@
+ 
+     generate_mips(dxvk->d3d11_context, view_entry->view);
+     vmsvga3d_dxvk_mark_d3d11_write(view_entry->surface);
++    VMVGA_TRACE_LOCAL(
++        VMVGA_TRACE_3D,
++        "DX-GENMIPS cid=%u view=%u mips=%u layers=%u format=%u bind=0x%x misc=0x%x",
++        cid, view_id, view_entry->surface->d3d11_desc.mip_levels,
++        view_entry->surface->d3d11_desc.array_size,
++        view_entry->surface->d3d11_desc.format,
++        view_entry->surface->d3d11_desc.bind_flags,
++        view_entry->surface->d3d11_desc.misc_flags);
+     return true;
+ #else
+     (void)dxvk;
+@@ -17373,7 +17423,48 @@
+     return false;
+ #endif
+ }
++
++bool vmsvga3d_dxvk_d3d11_surface_rescue(
++    VMSVGA3DDxvkSurface *surface, uint32_t slice, uint32_t level,
++    uint32_t width, uint32_t height, void *data, uint32_t pitch)
++{
++#if defined(__APPLE__)
++    static const VMSVGA3DDxvkGuid iid_dxgi_vk_surf = {
++        0x5546cf8cu, 0x77e7u, 0x4341u,
++        { 0xb0u, 0x5du, 0x8du, 0x4du, 0x50u, 0x00u, 0xe7u, 0x7du }
++    };
++    VMSVGA3DDxvkQueryInterface query = NULL;
++    VMSVGA3DVkInteropGetImageInfo get_info = NULL;
++    void *vk_surface = NULL;
++    uint64_t vk_image = 0;
++    uint32_t vk_layout = 0;
++    bool ok = false;
+ 
++    if (surface == NULL || !surface->d3d11_resident ||
++        !vmsvga3d_dxvk_get_method(surface->d3d11_resource,
++                                  VMSVGA3D_DXVK_IUNKNOWN_QUERY_INTERFACE,
++                                  &query, sizeof(query)) ||
++        !vmsvga3d_dxvk_succeeded(query(surface->d3d11_resource,
++                                       &iid_dxgi_vk_surf, &vk_surface)) ||
++        vk_surface == NULL) {
++        return false;
++    }
++    if (vmsvga3d_dxvk_get_method(vk_surface, 4u, &get_info,
++                                 sizeof(get_info)) &&
++        vmsvga3d_dxvk_succeeded(get_info(vk_surface, &vk_image, &vk_layout,
++                                         NULL))) {
++        ok = vmsvga_metal_read_vk_image(vk_image, slice, level, width, height,
++                                        data, pitch);
++    }
++    vmsvga3d_dxvk_release(vk_surface, VMSVGA3D_DXVK_IUNKNOWN_RELEASE);
++    return ok;
++#else
++    (void)surface; (void)slice; (void)level; (void)width; (void)height;
++    (void)data; (void)pitch;
++    return false;
++#endif
++}
++
+ void vmsvga3d_dxvk_d3d11_flush(VMSVGA3DDxvk *dxvk)
+ {
+ #if (defined(CONFIG_LINUX) && defined(__ELF__)) || defined(__APPLE__)
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_metal.h
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_metal.h
+@@ -26,6 +26,9 @@
+  * MTLBlitCommandEncoder, eliminating CPU shadow readback and surface eviction.
+  * Callers must flush both source and destination DXVK devices before calling.
+  */
++bool vmsvga_metal_read_vk_image(uint64_t vk_image, uint32_t slice,
++                                uint32_t level, uint32_t width,
++                                uint32_t height, void *data, uint32_t pitch);
+ bool vmsvga_metal_gpu_copy_vk_images(uint64_t src_vk_image, void *src_vk_queue,
+                                      VMSVGAMetalQueueLockFn src_lock_queue,
+                                      VMSVGAMetalQueueLockFn src_unlock_queue,
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_metal.m
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_metal.m
+@@ -1896,3 +1896,138 @@
+         return true;
+     }
+ }
++
++static uint32_t vmsvga_metal_pixel_bytes(MTLPixelFormat fmt)
++{
++    switch (fmt) {
++    case MTLPixelFormatA8Unorm:
++    case MTLPixelFormatR8Unorm:
++    case MTLPixelFormatR8Snorm:
++    case MTLPixelFormatR8Uint:
++    case MTLPixelFormatR8Sint:
++        return 1;
++    case MTLPixelFormatR16Unorm:
++    case MTLPixelFormatR16Snorm:
++    case MTLPixelFormatR16Uint:
++    case MTLPixelFormatR16Sint:
++    case MTLPixelFormatR16Float:
++    case MTLPixelFormatRG8Unorm:
++    case MTLPixelFormatRG8Snorm:
++    case MTLPixelFormatRG8Uint:
++    case MTLPixelFormatRG8Sint:
++    case MTLPixelFormatB5G6R5Unorm:
++    case MTLPixelFormatBGR5A1Unorm:
++        return 2;
++    case MTLPixelFormatR32Uint:
++    case MTLPixelFormatR32Sint:
++    case MTLPixelFormatR32Float:
++    case MTLPixelFormatRG16Unorm:
++    case MTLPixelFormatRG16Snorm:
++    case MTLPixelFormatRG16Uint:
++    case MTLPixelFormatRG16Sint:
++    case MTLPixelFormatRG16Float:
++    case MTLPixelFormatRGBA8Unorm:
++    case MTLPixelFormatRGBA8Unorm_sRGB:
++    case MTLPixelFormatRGBA8Snorm:
++    case MTLPixelFormatRGBA8Uint:
++    case MTLPixelFormatRGBA8Sint:
++    case MTLPixelFormatBGRA8Unorm:
++    case MTLPixelFormatBGRA8Unorm_sRGB:
++    case MTLPixelFormatRGB10A2Unorm:
++    case MTLPixelFormatRGB10A2Uint:
++    case MTLPixelFormatRG11B10Float:
++        return 4;
++    case MTLPixelFormatRG32Uint:
++    case MTLPixelFormatRG32Sint:
++    case MTLPixelFormatRG32Float:
++    case MTLPixelFormatRGBA16Unorm:
++    case MTLPixelFormatRGBA16Snorm:
++    case MTLPixelFormatRGBA16Uint:
++    case MTLPixelFormatRGBA16Sint:
++    case MTLPixelFormatRGBA16Float:
++        return 8;
++    case MTLPixelFormatRGBA32Uint:
++    case MTLPixelFormatRGBA32Sint:
++    case MTLPixelFormatRGBA32Float:
++        return 16;
++    default:
++        return 0;
++    }
++}
++
++/*
++ * Copies one image to memory on a command queue of its own, for use after the
++ * GPU refused the work of all other queues.  The textures are still there.
++ */
++bool vmsvga_metal_read_vk_image(uint64_t vk_image, uint32_t slice,
++                                uint32_t level, uint32_t width,
++                                uint32_t height, void *data, uint32_t pitch)
++{
++    static id<MTLCommandQueue> queue;
++    bool ok = false;
++
++    if (vk_image == 0 || data == NULL || width == 0 || height == 0 ||
++        !vmsvga_metal_resolve_mvk()) {
++        return false;
++    }
++
++    @autoreleasepool {
++        void *raw = NULL;
++
++        g_vkGetMTLTextureMVK(vk_image, &raw);
++
++        id<MTLTexture> tex = (__bridge id<MTLTexture>)raw;
++        NSUInteger bytes;
++
++        if (tex == nil || tex.sampleCount != 1 || tex.depth != 1 ||
++            (tex.textureType != MTLTextureType2D &&
++             tex.textureType != MTLTextureType2DArray &&
++             tex.textureType != MTLTextureTypeCube) ||
++            level >= tex.mipmapLevelCount ||
++            MAX(tex.width >> level, 1u) != width ||
++            MAX(tex.height >> level, 1u) != height ||
++            slice >= tex.arrayLength *
++                         (tex.textureType == MTLTextureTypeCube ? 6u : 1u) ||
++            (uint64_t)vmsvga_metal_pixel_bytes(tex.pixelFormat) * width !=
++                pitch) {
++            return false;
++        }
++
++        if (queue == nil) {
++            queue = [tex.device newCommandQueue];
++        }
++        bytes = (NSUInteger)pitch * height;
++
++        id<MTLBuffer> buffer =
++            [tex.device newBufferWithLength:bytes
++                                    options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer> cb = [queue commandBuffer];
++
++        if (buffer != nil && cb != nil) {
++            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++
++            [blit copyFromTexture:tex
++                             sourceSlice:slice
++                             sourceLevel:level
++                            sourceOrigin:MTLOriginMake(0, 0, 0)
++                              sourceSize:MTLSizeMake(width, height, 1)
++                                toBuffer:buffer
++                       destinationOffset:0
++                  destinationBytesPerRow:pitch
++                destinationBytesPerImage:bytes];
++            [blit endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            if (cb.status == MTLCommandBufferStatusCompleted) {
++                memcpy(data, buffer.contents, bytes);
++                ok = true;
++            }
++        }
++        [buffer release];
++        if (!ok) {
++            [queue release];
++            queue = nil;
++        }
++    }
++    return ok;
++}
+--- a/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu10.c
++++ b/src/qemu/hw/display/vmsvga3d/vmware_vga_vgpu10.c
+@@ -511,6 +511,10 @@
+         return fmt(DXGI_BC7_UNORM, VMSVGA3D_D3D10_LEVEL_11_0);
+     case SVGA3D_BC7_UNORM_SRGB:
+         return fmt(DXGI_BC7_UNORM_SRGB, VMSVGA3D_D3D10_LEVEL_11_0);
++    case SVGA3D_B4G4R4A4_UNORM:
++        return fmt(DXGI_B4G4R4A4_UNORM, VMSVGA3D_D3D10_LEVEL_11_1);
++    case SVGA3D_R11G11B10_TYPELESS:
++        return fmt(DXGI_R11G11B10_FLOAT, VMSVGA3D_D3D10_LEVEL_10_0);
+     default:
+         return fmt(DXGI_UNKNOWN, VMSVGA3D_D3D10_LEVEL_INVALID);
+     }
+@@ -5478,34 +5482,27 @@
+         return true;
+     }
+ 
+-    /* The compatibility fallback is only valid for a genuinely unconstrained
+-     * generic varying.  INTEGER means there is real integer evidence but the
+-     * signedness is unresolved, while CONFLICT means contradictory evidence;
+-     * guessing FLOAT32 for either would destroy the conservative inference
+-     * semantics.
++    /* No shader is refused for a type that cannot be told: that would drop
++     * whole draws, for example every depth-only pass (shadow maps) of a vertex
++     * shader that writes one varying with float and with integer instructions.
++     * The registers carry plain bits, so the choice matters only for the
++     * interpolation, and with a consumer its view of the type wins earlier.
+      */
+     if (entry->semanticName == SVGADX_SIGNATURE_SEMANTIC_NAME_UNDEFINED) {
+-        if (inferred_type == SHADER_INFER_TYPE_UNKNOWN) {
+-            *component_type = VMSVGA3D_D3D10_SHADER_COMPONENT_FLOAT32;
+-            VMVGA_TRACE_LOCAL(
+-                VMVGA_TRACE_3D,
+-                "DX-SIGNATURE-FALLBACK program=%u blob=0x%08x index=%u "
+-                "reg=%u mask=0x%02x inference=unknown fallback=FLOAT32",
+-                info != NULL ? info->program_type : UINT32_MAX, blob_type, index,
+-                entry->registerIndex, entry->mask & 0xffu);
+-            return true;
+-        }
++        bool integer = inferred_type == SHADER_INFER_TYPE_INTEGER;
+ 
++        *component_type = integer ? VMSVGA3D_D3D10_SHADER_COMPONENT_UINT32
++                                  : VMSVGA3D_D3D10_SHADER_COMPONENT_FLOAT32;
+         VMVGA_TRACE_LOCAL(
+             VMVGA_TRACE_3D,
+-            "DX-SIGNATURE-REJECT program=%u blob=0x%08x index=%u reg=%u "
+-            "mask=0x%02x inference=%s",
++            "DX-SIGNATURE-FALLBACK program=%u blob=0x%08x index=%u "
++            "reg=%u mask=0x%02x inference=%s fallback=%s",
+             info != NULL ? info->program_type : UINT32_MAX, blob_type, index,
+             entry->registerIndex, entry->mask & 0xffu,
+-            inferred_type == SHADER_INFER_TYPE_INTEGER ? "integer-ambiguous" :
+-            inferred_type == SHADER_INFER_TYPE_CONFLICT ? "conflict" :
+-            "invalid");
+-        return false;
++            integer ? "integer-ambiguous" :
++            inferred_type == SHADER_INFER_TYPE_CONFLICT ? "conflict" : "unknown",
++            integer ? "UINT32" : "FLOAT32");
++        return true;
+     }
+ 
+     /* Preserve the existing behavior for non-generic/system-value entries.
+@@ -10324,7 +10321,45 @@
+     }
+     return true;
+ }
++
++/* Makes the objects of a context again on a new device, from the tables that
++ * the guest keeps.  The next command of the context selects it again, which
++ * replays the rest of its state. */
++static void vmsvga3d_dx_context_renew(struct vmsvga_state_s *s, uint32_t cid)
++{
++    VMSVGA3DDXContext *context = vmsvga3d_dx_context(s, cid);
++    uint32_t type;
++    uint32_t i;
+ 
++    for (type = 0; type < SVGA_COTABLE_MAX; type++) {
++        if (context->cotables[type].host != NULL) {
++            (void)vmsvga3d_d3d10_state_cotable_replay_live(
++                s, cid, type, 0, context->cotables[type].capacity_entries,
++                false);
++        }
++    }
++    for (i = 0; i < context->cotables[SVGA_COTABLE_DXSHADER].capacity_entries;
++         i++) {
++        SVGACOTableDXShaderEntry *entry =
++            vmsvga3d_dx_cotable_entry_ptr(s, cid, SVGA_COTABLE_DXSHADER, i);
++        SVGA3dCmdDXBindShader bind;
++
++        if (entry == NULL || entry->sizeInBytes == 0 ||
++            entry->type == SVGA3D_SHADERTYPE_INVALID ||
++            entry->mobid == SVGA3D_INVALID_ID) {
++            continue;
++        }
++        bind.cid = cid;
++        bind.shid = i;
++        bind.mobid = entry->mobid;
++        bind.offsetInBytes = entry->offsetInBytes;
++        (void)vmsvga3d_d3d10_shader_bind_live(s, &bind);
++    }
++    context->renderer_dirty |= VMSVGA3D_DX_CTX_F_STATE_ALL |
++                               VMSVGA3D_DX_CTX_F_STATE_SHADER_LINKAGE;
++    context->last_views_ensured_gen = 0;
++}
++
+ static bool vmsvga3d_d3d10_surface_info_live(
+     const VMSVGA3DSurface *surface, VMSVGA3DD3D10SurfaceInfo *info)
+ {
+@@ -10369,11 +10404,13 @@
+     info->autogen_filter = surface->autogen_filter;
+     info->surface_bytes = surface->mips[0].data_size;
+     info->buffer_byte_stride = surface->buffer_byte_stride;
+-    info->has_initial_data = true;
++    info->has_initial_data = false;
+ 
++    /* The guest may have written some of the subresources only, for example
++     * the top level before it lets the GPU make the other mip levels. */
+     for (i = 0; i < expected_mips; i++) {
+-        if (surface->mips[i].data == NULL) {
+-            info->has_initial_data = false;
++        if (surface->mips[i].data != NULL) {
++            info->has_initial_data = true;
+             break;
+         }
+     }
+@@ -10386,6 +10423,7 @@
+     VMSVGA3DDxvkSubresourceData **initial_data, uint32_t *initial_data_count)
+ {
+     VMSVGA3DDxvkSubresourceData *data;
++    size_t zero_size = 0;
+     uint32_t count;
+     uint32_t i;
+ 
+@@ -10406,17 +10444,22 @@
+         return false;
+     }
+ 
+-    data = g_try_new0(VMSVGA3DDxvkSubresourceData, count);
++    /* Subresources that the guest never wrote share zeros behind the table. */
++    for (i = 0; i < count; i++) {
++        if (surface->mips[i].data == NULL) {
++            zero_size = MAX(zero_size, surface->mips[i].data_size);
++        }
++    }
++
++    data = g_try_malloc0(count * sizeof(*data) + zero_size);
+     if (data == NULL) {
+         return false;
+     }
+ 
+     for (i = 0; i < count; i++) {
+-        if (surface->mips[i].data == NULL) {
+-            g_free(data);
+-            return false;
+-        }
+-        data[i].data = surface->mips[i].data;
++        data[i].data = surface->mips[i].data != NULL
++                           ? (const void *)surface->mips[i].data
++                           : (const void *)(data + count);
+         data[i].row_pitch = surface->mips[i].pitch;
+         data[i].slice_pitch = surface->mips[i].plane_size;
+     }
+@@ -15492,6 +15535,20 @@
+     if (!vmsvga3d_dx_level_supported(s, level) ||
+         !vmsvga3d_d3d10_srv_realize_live(s, cid, plan.view_id)) {
+         return false;
++    }
++
++    {
++        SVGACOTableDXSRViewEntry *entry = vmsvga3d_dx_cotable_entry_ptr(
++            s, cid, SVGA_COTABLE_SRVIEW, plan.view_id);
++
++        VMVGA_TRACE_LOCAL(
++            VMVGA_TRACE_3D,
++            "DX-GENMIPS-VIEW cid=%u view=%u sid=%u dim=%u format=%u "
++            "desc=%u,%u,%u,%u",
++            cid, plan.view_id, entry->sid, entry->resourceDimension,
++            entry->format, entry->desc.tex.mostDetailedMip,
++            entry->desc.tex.firstArraySlice, entry->desc.tex.mipLevels,
++            entry->desc.tex.arraySize);
+     }
+ 
+     return vmsvga3d_dxvk_d3d11_generate_mips(
+--- a/src/qemu/system/main.c
++++ b/src/qemu/system/main.c
+@@ -39,6 +39,7 @@
+ 
+ #ifdef CONFIG_DARWIN
+ #include <CoreFoundation/CoreFoundation.h>
++#include <execinfo.h>
+ #endif
+ 
+ static void *qemu_default_main(void *opaque)
+@@ -66,8 +67,30 @@
+ int (*qemu_main)(void) = os_darwin_cfrunloop_main;
+ #endif
+ 
++#ifdef CONFIG_DARWIN
++/* tools/test-vm.sh: a crash of the copy goes to its log, without a window
++ * of macOS in front of the user. */
++static void crash_to_log(int sig)
++{
++    void *frames[64];
++
++    dprintf(STDERR_FILENO, "CRASH signal %d\n", sig);
++    backtrace_symbols_fd(frames, backtrace(frames, 64), STDERR_FILENO);
++    _exit(128 + sig);
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
++#ifdef CONFIG_DARWIN
++    if (getenv("WVM_CRASH_TO_LOG")) {
++        signal(SIGSEGV, crash_to_log);
++        signal(SIGBUS, crash_to_log);
++        signal(SIGABRT, crash_to_log);
++        signal(SIGTRAP, crash_to_log);
++        signal(SIGILL, crash_to_log);
++    }
++#endif
+     qemu_init(argc, argv);
+ 
+     /*

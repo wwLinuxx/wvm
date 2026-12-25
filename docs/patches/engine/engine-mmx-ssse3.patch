@@ -1,0 +1,160 @@
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_sse.c b/Source/HybridHypervisor/Sources/CEngine/emit_sse.c
+index c267499a..589afecc 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_sse.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_sse.c
+@@ -1235,6 +1235,29 @@ static inline int sse_same_reg_const(int opc) {
+ }
+ 
+ static void emit_sse_core(const Insn *in, int live);
++
++// The MMX forms of SSSE3. v28 holds the destination operand and v29 the source, both scratch copies with the operand in the low half.
++// The result is left in the low half of v28.
++static void emit_mmx_ssse3(const Insn *in) {
++    enum { A = 28, B = 29 };
++    Insn t = *in;
++    t.pfx = 0x66;
++    t.reg = A;
++    t.rm = B;
++    t.rm_reg = true;
++    if (in->sub == 2) { // palignr shifts the 16 bytes dst:src right, zeros coming in above
++        ins_elem(B, 1, A, 0, 8);
++        E(0x6F00E400u | A); // movi v28.2d, #0
++    } else if (in->opc == 0x00) { // pshufb: only the low three index bits count
++        E(0x4F04E400u | 7 << 5 | V_S0); // movi v24.16b, #0x87
++        E(0x4E201C00u | V_S0 << 16 | B << 5 | B);
++    } else if (in->opc <= 0x07 && in->opc != 0x04) { // horizontal: the four pairs of dst:src are one xmm operand
++        ins_elem(A, 1, B, 0, 8);
++        t.rm = A;
++    }
++    emit_ssse3(&t);
++}
++
+ static void emit_mmx(const Insn *in, int live) {
+     enum { A = 28, B = 29 }; // the operations use v24-v27 and V_MEM
+     int opc = in->opc, dm = in->reg & 7, sm = in->rm & 7, write = dm;
+@@ -1258,7 +1281,8 @@ static void emit_mmx(const Insn *in, int live) {
+         sse_mmx_seq_break();
+         return;
+     }
+-    if (opc == 0x6C || opc == 0x6D || opc == 0xD6 || opc == 0xF0 ||
++    bool xfer = opc == 0xD6 && in->rm_reg && (in->pfx == 0xF3 || in->pfx == 0xF2); // movq2dq, movdq2q
++    if (opc == 0x6C || opc == 0x6D || (opc == 0xD6 && !xfer) || opc == 0xF0 ||
+         ((opc == 0xC5 || opc == 0xD7) && !in->rm_reg) ||
+         (opc == 0xE7 && in->rm_reg)) {
+         svc(SVC_UD);
+@@ -1392,7 +1416,30 @@ static void emit_mmx(const Insn *in, int live) {
+                 wrote_mm = false;
+                 break;
+             }
++            case 0xD6: {
++                if (in->pfx == 0xF3) {
++                    mmx_res_load_v(A, sm, allow_vcache, true);
++                    RR(0x1E604000u, in->reg, A); // fmov d_xmm, d_mm clears the high half
++                    wrote_mm = false;
++                } else {
++                    RR(0x1E604000u, A, in->rm);
++                    mmx_res_store_v(A, dm, allow_vcache, track_exp);
++                }
++                break;
++            }
+             default: {
++                if (in->sub != 0) {
++                    if (in->rm_reg)
++                        mmx_res_load_v(B, sm, allow_vcache, true);
++                    else
++                        vldst(3, true, B, addr_prepare(in, 8));
++                    mmx_res_load_v(A, dm, allow_vcache, true);
++                    emit_mmx_ssse3(in);
++                    mmx_res_store_v(A, write, allow_vcache, track_exp);
++                    if (!entered_here)
++                        mmx_res_ensure_entered_post();
++                    break;
++                }
+                 bool is_punpckh = (opc >= 0x68 && opc <= 0x6A);
+                 bool is_pack = (opc == 0x63 || opc == 0x67 || opc == 0x6B);
+                 bool is_var_shift = (opc == 0xD1 || opc == 0xD2 || opc == 0xD3 ||
+@@ -1515,6 +1562,15 @@ static void emit_mmx(const Insn *in, int live) {
+             emit_sse_core(&t, live); // the destination is a general register
+             mmx_enter();
+             return;
++        case 0xD6:
++            if (in->pfx == 0xF3) {
++                mm_ldst(true, A, sm);
++                RR(0x1E604000u, in->reg, A);
++                mmx_enter();
++                return;
++            }
++            RR(0x1E604000u, A, in->rm);
++            break;
+         default: { // two operands, the second register or memory
+             mm_ldst(true, A, dm);
+             if (in->rm_reg)
+@@ -1524,6 +1580,10 @@ static void emit_mmx(const Insn *in, int live) {
+                 int size = opc >= 0x60 && opc <= 0x62 ? 2 : 3;
+                 vldst(size, true, B, addr_prepare(in, 1 << size));
+             }
++            if (in->sub != 0) {
++                emit_mmx_ssse3(in);
++                break;
++            }
+             t.reg = A;
+             t.rm = B;
+             t.rm_reg = true;
+@@ -1553,6 +1613,9 @@ void emit_sse(const Insn *in, int live) {
+                  ((in->opc >= 0x60 && in->opc <= 0x76) || (in->opc >= 0xD1 && in->opc <= 0xFE && in->opc != 0xE6));
+     bool is_mmx = in->op == OP_SSE && in->sub == 0 && in->pfx == 0 &&
+                   (intop || in->opc == 0x77 || in->opc == 0x7E || in->opc == 0x7F || in->opc == 0xC4 || in->opc == 0xC5);
++    if (in->op == OP_SSE && ((in->pfx == 0 && (in->sub == 1 || in->sub == 2)) ||
++                             (in->sub == 0 && in->opc == 0xD6 && in->rm_reg && (in->pfx == 0xF3 || in->pfx == 0xF2))))
++        is_mmx = true;
+     if (is_mmx) {
+         emit_mmx(in, live);
+         return;
+diff --git a/Source/HybridHypervisor/Sources/CEngine/tier2.c b/Source/HybridHypervisor/Sources/CEngine/tier2.c
+index 6841c4b5..ebe9e4f4 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/tier2.c
++++ b/Source/HybridHypervisor/Sources/CEngine/tier2.c
+@@ -1144,6 +1144,8 @@ static bool t2_insn_vec_rw(const Insn *in, u16 *out_rd, u16 *out_wr) {
+         return ext_insn_vec_rw(in, out_rd, out_wr);
+     if (in->op == OP_SSE) {
+         if (in->sub != 0) {
++            if (in->pfx == 0)
++                return false; // MMX forms of SSSE3
+             if (in->sub == 5 || in->opc == 0x10 || in->opc == 0x14 || in->opc == 0x15)
+                 return false; // PCMPISTRI / implicit XMM0 blends
+             *out_rd = (u16)(1u << in->reg);
+@@ -1156,8 +1158,8 @@ static bool t2_insn_vec_rw(const Insn *in, u16 *out_rd, u16 *out_wr) {
+         if (pfx == 0 && ((opc >= 0x60 && opc <= 0x77) || (opc >= 0xD1 && opc <= 0xFE && opc != 0xE6) ||
+                          opc == 0x7E || opc == 0x7F || opc == 0xC4 || opc == 0xC5))
+             return false; // MMX
+-        if (opc == 0xF7)
+-            return false; // MASKMOVDQU
++        if (opc == 0xF7 || (opc == 0xD6 && pfx != 0x66))
++            return false; // MASKMOVDQU, MOVQ2DQ, MOVDQ2Q
+         bool pure_ld = !in->rm_reg && ((opc == 0x10 && (pfx == 0 || pfx == 0x66 || pfx == 0xF2 || pfx == 0xF3)) ||
+                                        (opc == 0x28 && (pfx == 0 || pfx == 0x66)) ||
+                                        (opc == 0x6F && (pfx == 0x66 || pfx == 0xF3)) ||
+diff --git a/Source/HybridHypervisor/Sources/CEngine/x86_decode.c b/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
+index 67cda0f2..b3502f22 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
++++ b/Source/HybridHypervisor/Sources/CEngine/x86_decode.c
+@@ -825,7 +825,9 @@ static void decode_inner(u64 rip, Insn *in, const u8 *b, int avail) {
+                 MODRM();
+                 in->op = OP_MOVBE;
+                 in->to_reg = false;
+-            } else if (mand == 0x66 && ((opc == 0x38 && (p[0] <= 0x0B || (p[0] >= 0x1C && p[0] <= 0x1E))) || (opc == 0x3A && p[0] == 0x0F))) {
++            } else if ((mand == 0x66 || mand == 0) &&
++                       ((opc == 0x38 && (p[0] <= 0x0B || (p[0] >= 0x1C && p[0] <= 0x1E))) || (opc == 0x3A && p[0] == 0x0F))) {
++                // Without 66 these are the MMX forms (pfx 0), which video decoders use heavily.
+                 // SSSE3. macOS compilers assume it for x86_64, so real binaries contain it.
+                 bool imm = opc == 0x3A;
+                 opc = *p++;
+@@ -1953,7 +1955,7 @@ static bool x86_sse_natively_supported(const Insn *in) {
+         case 0xC5:
+             return pfx == 0x66 && in->rm_reg;
+         case 0xD6:
+-            return pfx == 0x66;
++            return pfx == 0x66 || ((pfx == 0xF3 || pfx == 0xF2) && in->rm_reg); /* movq2dq, movdq2q */
+         case 0xF7:
+             return false;
+         default:

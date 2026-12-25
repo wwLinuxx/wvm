@@ -1,0 +1,367 @@
+Fixes from QEMU after f9587d40 (https://gitlab.com/qemu-project/qemu) that WVM has a use for. c8852715 is adapted to our sources, the
+others are as in QEMU, without their tests. The first five are about TCG. It runs the start of every VM, and after an instruction
+that the engine does not know up to 2048 more, so also ordinary code of Windows and Linux.
+
+9304830d  accel/tcg/cputlb.c          With several CPUs a write could miss the check for changed code, and old code went on running.
+c8852715  accel/tcg/cputlb.c          After the kernel changed a mapping inside a large page, TCG could still run the old code of it.
+d228536a  tcg/optimize.c              Wrong result: sign-extend a byte, rotate, sign-extend again. The last step was dropped.
+57231eff  tcg/aarch64                 Wrong ARM instructions for min and max on Macs with FEAT_CSSC. The M4 has none, a newer Mac may.
+a5b4837a  target/i386/tcg/decode-new  VROUNDSS or VROUNDSD with VEX.L=1: any program, without rights, could end the whole VM.
+cfa70f3a  hw/usb/hcd-xhci.c           CVE-2026-111819: a hostile guest could reach freed memory of WVM on the Mac.
+
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -739,7 +739,8 @@
+     tlb_flush_vtlb_page_mask_locked(cpu, mmu_idx, page, -1);
+ }
+ 
+-static void tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
++/* Return true if the entire tlb was flushed. */
++static bool tlb_flush_page_locked(CPUState *cpu, int midx, vaddr page)
+ {
+     vaddr lp_addr = cpu->neg.tlb.d[midx].large_page_addr;
+     vaddr lp_mask = cpu->neg.tlb.d[midx].large_page_mask;
+@@ -750,12 +751,13 @@
+                   VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+                   midx, lp_addr, lp_mask);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+-    } else {
+-        if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
+-            tlb_n_used_entries_dec(cpu, midx);
+-        }
+-        tlb_flush_vtlb_page_locked(cpu, midx, page);
++        return true;
+     }
++    if (tlb_flush_entry_locked(tlb_entry(cpu, midx, page), page)) {
++        tlb_n_used_entries_dec(cpu, midx);
++    }
++    tlb_flush_vtlb_page_locked(cpu, midx, page);
++    return false;
+ }
+ 
+ /**
+@@ -772,6 +774,7 @@
+                                              MMUIdxMap idxmap)
+ {
+     int mmu_idx;
++    bool flush_all = false;
+ 
+     assert_cpu_is_self(cpu);
+ 
+@@ -781,7 +784,7 @@
+     tlb_context_invalidate_locked(cpu, false);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         if ((idxmap >> mmu_idx) & 1) {
+-            tlb_flush_page_locked(cpu, mmu_idx, addr);
++            flush_all |= tlb_flush_page_locked(cpu, mmu_idx, addr);
+         }
+     }
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+@@ -790,8 +793,12 @@
+      * Discard jump cache entries for any tb which might potentially
+      * overlap the flushed page, which includes the previous.
+      */
+-    tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
+-    tb_jmp_cache_clear_page(cpu, addr);
++    if (flush_all) {
++        tcg_flush_jmp_cache(cpu);
++    } else {
++        tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
++        tb_jmp_cache_clear_page(cpu, addr);
++    }
+ }
+ 
+ /**
+@@ -901,7 +908,8 @@
+     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
+ }
+ 
+-static void tlb_flush_range_locked(CPUState *cpu, int midx,
++/* Return true if the entire tlb was flushed. */
++static bool tlb_flush_range_locked(CPUState *cpu, int midx,
+                                    vaddr addr, vaddr len,
+                                    unsigned bits)
+ {
+@@ -927,7 +935,7 @@
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx "+%016" VADDR_PRIx ")\n",
+                   midx, addr, mask, len);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+-        return;
++        return true;
+     }
+ 
+     /*
+@@ -940,7 +948,7 @@
+                   "%016" VADDR_PRIx "/%016" VADDR_PRIx ")\n",
+                   midx, d->large_page_addr, d->large_page_mask);
+         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
+-        return;
++        return true;
+     }
+ 
+     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
+@@ -952,6 +960,7 @@
+         }
+         tlb_flush_vtlb_page_mask_locked(cpu, midx, page, mask);
+     }
++    return false;
+ }
+ 
+ typedef struct {
+@@ -964,6 +973,7 @@
+ static void tlb_flush_range_by_mmuidx_async_0(CPUState *cpu,
+                                               TLBFlushRangeData d)
+ {
++    bool flush_all = false;
+     int mmu_idx;
+ 
+     assert_cpu_is_self(cpu);
+@@ -975,7 +985,8 @@
+     tlb_context_invalidate_locked(cpu, false);
+     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+         if ((d.idxmap >> mmu_idx) & 1) {
+-            tlb_flush_range_locked(cpu, mmu_idx, d.addr, d.len, d.bits);
++            flush_all |= tlb_flush_range_locked(cpu, mmu_idx, d.addr,
++                                                d.len, d.bits);
+         }
+     }
+     qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+@@ -984,7 +995,7 @@
+      * If the length is larger than the jump cache size, then it will take
+      * longer to clear each entry individually than it will to clear it all.
+      */
+-    if (d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
++    if (flush_all || d.len >= (TARGET_PAGE_SIZE * TB_JMP_CACHE_SIZE)) {
+         tcg_flush_jmp_cache(cpu);
+         return;
+     }
+@@ -1585,12 +1596,13 @@
+             copy_tlb_helper_locked(&tmptlb, tlb);
+             copy_tlb_helper_locked(tlb, vtlb);
+             copy_tlb_helper_locked(vtlb, &tmptlb);
+-            qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+ 
+             CPUTLBEntryFull *f1 = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+             CPUTLBEntryFull *f2 = &cpu->neg.tlb.d[mmu_idx].vfulltlb[vidx];
+             CPUTLBEntryFull tmpf;
+             tmpf = *f1; *f1 = *f2; *f2 = tmpf;
++            qemu_spin_unlock(&cpu->neg.tlb.c.lock);
++
+             return true;
+         }
+     }
+--- a/tcg/optimize.c
++++ b/tcg/optimize.c
+@@ -2703,17 +2703,26 @@
+         z_mask = do_constant_folding(op->opc, ctx->type, z_mask, sh);
+         o_mask = do_constant_folding(op->opc, ctx->type, o_mask, sh);
+ 
+-        if (op->opc == INDEX_op_shr) {
++        switch (op->opc) {
++        case INDEX_op_shr:
++        case INDEX_op_rotl:
++        case INDEX_op_rotr:
+             /*
+-             * Logical right shift will force the sign bit zero.
++             * Logical right shift will force the sign bit zero, and
++             * a rotate may move bits unrelated to the sign into it.
+              * Don't bother computing s_mask and let fold_masks
+              * recompute from z_mask.
+              */
+             return fold_masks_zo(ctx, op, z_mask, o_mask);
+-        }
+ 
+-        s_mask = do_constant_folding(op->opc, ctx->type, s_mask, sh);
+-        return fold_masks_zos(ctx, op, z_mask, o_mask, s_mask);
++        case INDEX_op_sar:
++        case INDEX_op_shl:
++            s_mask = do_constant_folding(op->opc, ctx->type, s_mask, sh);
++            return fold_masks_zos(ctx, op, z_mask, o_mask, s_mask);
++
++        default:
++            g_assert_not_reached();
++        }
+     }
+ 
+     switch (op->opc) {
+--- a/tcg/aarch64/tcg-target.c.inc
++++ b/tcg/aarch64/tcg-target.c.inc
+@@ -549,10 +549,10 @@
+     Irrr_UMULH         = 0x9bc07c00,
+     Irrr_UDIV          = 0x1ac00800,
+     Irrr_SDIV          = 0x1ac00c00,
+-    Irrr_SMAX          = 0x1ac00600,
+-    Irrr_UMAX          = 0x1ac00640,
+-    Irrr_SMIN          = 0x1ac00680,
+-    Irrr_UMIN          = 0x1ac006c0,
++    Irrr_SMAX          = 0x1ac06000,
++    Irrr_UMAX          = 0x1ac06400,
++    Irrr_SMIN          = 0x1ac06800,
++    Irrr_UMIN          = 0x1ac06c00,
+ 
+     /* Data-processing (3 source) instructions.  */
+     Irrrr_MADD         = 0x1b000000,
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -260,6 +260,7 @@
+ #define svm(a) .intercept = SVM_EXIT_##a, .has_intercept = true,
+ 
+ #define avx2_256 .vex_special = X86_VEX_AVX2_256,
++#define vex_lig .vex_special = X86_VEX_LIG,
+ 
+ #define P_00          1
+ #define P_66          (1 << PREFIX_DATA)
+@@ -996,8 +997,8 @@
+      * For other unary operations such as VSQRTSx this is hidden by the "REPScalar"
+      * value of vex_special, because the table lists the operand types of VSQRTPx.
+      */
+-    [0x0a] = X86_OP_ENTRY4(VROUNDSS,   V,x,  H,x, W,ss, vex3 cpuid(SSE41) p_66),
+-    [0x0b] = X86_OP_ENTRY4(VROUNDSD,   V,x,  H,x, W,sd, vex3 cpuid(SSE41) p_66),
++    [0x0a] = X86_OP_ENTRY4(VROUNDSS,   V,x,  H,x, W,ss, vex3 vex_lig cpuid(SSE41) p_66),
++    [0x0b] = X86_OP_ENTRY4(VROUNDSD,   V,x,  H,x, W,sd, vex3 vex_lig cpuid(SSE41) p_66),
+     [0x0c] = X86_OP_ENTRY4(VBLENDPS,   V,x,  H,x,  W,x,  vex4 cpuid(SSE41) p_66),
+     [0x0d] = X86_OP_ENTRY4(VBLENDPD,   V,x,  H,x,  W,x,  vex4 cpuid(SSE41) p_66),
+     [0x0e] = X86_OP_ENTRY4(VPBLENDW,   V,x,  H,x,  W,x,  vex4 cpuid(SSE41) avx2_256 p_66),
+@@ -1053,8 +1054,8 @@
+     static const X86OpEntry opcodes_0F10_mem[4] = {
+         X86_OP_ENTRY3(MOVDQ,      V,x,  None,None, W,x,  vex4_unal), /* MOVUPS */
+         X86_OP_ENTRY3(MOVDQ,      V,x,  None,None, W,x,  vex4_unal), /* MOVUPD */
+-        X86_OP_ENTRY3(VMOVSS_ld,  V,x,  H,x,       M,ss, vex5),
+-        X86_OP_ENTRY3(VMOVSD_ld,  V,x,  H,x,       M,sd, vex5),
++        X86_OP_ENTRY3(VMOVSS_ld,  V,x,  H,x,       M,ss, vex5 vex_lig),
++        X86_OP_ENTRY3(VMOVSD_ld,  V,x,  H,x,       M,sd, vex5 vex_lig),
+     };
+ 
+     if ((get_modrm(s, env) >> 6) == 3) {
+@@ -1076,8 +1077,8 @@
+     static const X86OpEntry opcodes_0F11_mem[4] = {
+         X86_OP_ENTRY3(MOVDQ,      W,x,  None,None, V,x, vex4_unal), /* MOVUPS */
+         X86_OP_ENTRY3(MOVDQ,      W,x,  None,None, V,x, vex4_unal), /* MOVUPD */
+-        X86_OP_ENTRY3(VMOVSS_st,  M,ss, None,None, V,x, vex5),
+-        X86_OP_ENTRY3(VMOVLPx_st, M,sd, None,None, V,x, vex5), /* MOVSD */
++        X86_OP_ENTRY3(VMOVSS_st,  M,ss, None,None, V,x, vex5 vex_lig),
++        X86_OP_ENTRY3(VMOVLPx_st, M,sd, None,None, V,x, vex5 vex_lig), /* MOVSD */
+     };
+ 
+     if ((get_modrm(s, env) >> 6) == 3) {
+@@ -2658,6 +2659,10 @@
+ 
+     switch (e->vex_special) {
+     case X86_VEX_None:
++        break;
++
++    case X86_VEX_LIG:
++        s->vex_l = 0;
+         break;
+ 
+     case X86_VEX_REPScalar:
+--- a/target/i386/tcg/decode-new.h
++++ b/target/i386/tcg/decode-new.h
+@@ -263,6 +263,12 @@
+      * operands, and thus handled by decode_op_size.
+      */
+     X86_VEX_AVX2_256,
++
++    /*
++     * Instructions that do not care about VEX.L; used for scalar operands, because
++     * they *should* be used only with VEX.L=0 but may accept VEX.L=1 on some machines.
++     */
++    X86_VEX_LIG,
+ } X86VEXSpecial;
+ 
+ 
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -3316,50 +3316,74 @@
+     .valid.max_access_size = 4,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
++
++static bool xhci_engage_reentrancy_guard(XHCIState *xhci)
++{
++    bool prev_engaged = xhci->parent.mem_reentrancy_guard.engaged_in_io;
++
++    xhci->parent.mem_reentrancy_guard.engaged_in_io = true;
++    return prev_engaged;
++}
+ 
++static void xhci_restore_reentrancy_guard(XHCIState *xhci, bool engaged)
++{
++    xhci->parent.mem_reentrancy_guard.engaged_in_io = engaged;
++}
++
+ static void xhci_attach(USBPort *usbport)
+ {
+     XHCIState *xhci = usbport->opaque;
+     XHCIPort *port = xhci_lookup_port(xhci, usbport);
++    bool prev_engaged = xhci_engage_reentrancy_guard(xhci);
+ 
+     xhci_port_update(port, 0);
++    xhci_restore_reentrancy_guard(xhci, prev_engaged);
+ }
+ 
+ static void xhci_detach(USBPort *usbport)
+ {
+     XHCIState *xhci = usbport->opaque;
+     XHCIPort *port = xhci_lookup_port(xhci, usbport);
++    bool prev_engaged = xhci_engage_reentrancy_guard(xhci);
+ 
+     xhci_detach_slot(xhci, usbport);
+     xhci_port_update(port, 1);
++    xhci_restore_reentrancy_guard(xhci, prev_engaged);
+ }
+ 
+ static void xhci_wakeup(USBPort *usbport)
+ {
+     XHCIState *xhci = usbport->opaque;
+     XHCIPort *port = xhci_lookup_port(xhci, usbport);
++    bool prev_engaged;
+ 
+     assert(port);
+     if (get_field(port->portsc, PORTSC_PLS) != PLS_U3) {
+         return;
+     }
++    prev_engaged = xhci_engage_reentrancy_guard(xhci);
+     set_field(&port->portsc, PLS_RESUME, PORTSC_PLS);
+     xhci_port_notify(port, PORTSC_PLC);
++    xhci_restore_reentrancy_guard(xhci, prev_engaged);
+ }
+ 
+ static void xhci_complete(USBPort *port, USBPacket *packet)
+ {
+     XHCITransfer *xfer = container_of(packet, XHCITransfer, packet);
++    XHCIState *xhci = xfer->epctx->xhci;
++    bool prev_engaged;
+ 
+     if (packet->status == USB_RET_REMOVE_FROM_QUEUE) {
+         xhci_ep_nuke_one_xfer(xfer, 0);
+         return;
+     }
++    prev_engaged = xhci_engage_reentrancy_guard(xhci);
+     xhci_try_complete_packet(xfer);
+     xhci_kick_epctx(xfer->epctx, xfer->streamid);
+     if (xfer->complete) {
+         xhci_ep_free_xfer(xfer);
+     }
++    xhci_restore_reentrancy_guard(xhci, prev_engaged);
+ }
+ 
+ static void xhci_child_detach(USBPort *uport, USBDevice *child)
+@@ -3411,6 +3435,7 @@
+ {
+     XHCIState *xhci = container_of(bus, XHCIState, bus);
+     int slotid;
++    bool prev_engaged;
+ 
+     DPRINTF("%s\n", __func__);
+     slotid = ep->dev->addr;
+@@ -3419,7 +3444,9 @@
+         DPRINTF("%s: oops, no slot for dev %d\n", __func__, ep->dev->addr);
+         return;
+     }
++    prev_engaged = xhci_engage_reentrancy_guard(xhci);
+     xhci_kick_ep(xhci, slotid, xhci_find_epid(ep), stream);
++    xhci_restore_reentrancy_guard(xhci, prev_engaged);
+ }
+ 
+ static USBBusOps xhci_bus_ops = {

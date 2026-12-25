@@ -1,0 +1,222 @@
+diff -ruN a/src/engine/Monitor/monitor.c b/src/engine/Monitor/monitor.c
+--- a/src/engine/Monitor/monitor.c	2026-12-23 19:28:15
++++ b/src/engine/Monitor/monitor.c	2026-12-23 19:28:15
+@@ -73,6 +73,8 @@
+     u64 note_wait_cr3, note_wait_status;
+     u64 rs_saved[MAX_VIEWS]; // where this vCPU's return stack stood when it left each view. 0: not been there yet
+     u32 lock_depth, rs_epoch;
++    bool code_dropped; // the last way out of the monitor dropped blocks of a page that another vCPU is writing on TCG
++    u32 flush_due; // the guest flushed translations: on the way out, page tables that others are writing on TCG are due a look
+     u64 smc_held; // frame + 1: this vCPU's one-off store to a code frame hasn't run yet, so nobody may protect that frame again
+     u64 shadow_step_rip;
+     bool shadow_stepping; // stepping an x86 instruction in the interrupt shadow, not just its first ARM word
+@@ -2309,6 +2311,20 @@
+ }
+ static inline u64 view_ttbr0(View *v, u32 asid) { return (v->ttbr0 & ~(0xFFFFULL << 48)) | (u64)asid << 48; }
+ 
++// Makes v's tables the ones the MMU walks. The ASID for both halves is in TTBR0, so with a new TTBR0 beside the old TTBR1 a walk that the CPU does ahead of
++// time enters a kernel page of the old view under the new view's ASID. The new view's tables know nothing of that page and no TLBI for it ever follows: when the
++// guest maps another frame there, a kernel stack for one, the new view goes on using the old frame. ASID 0 belongs to no view and stands in between.
++static inline void view_load_ttbrs(View *v, u32 asid, bool kernel_half) {
++    if (kernel_half) {
++        WSR(ttbr0_el1, view_ttbr0(v, 0));
++        __asm__ volatile("isb");
++        WSR(ttbr1_el1, v->ttbr1);
++        __asm__ volatile("isb");
++    }
++    WSR(ttbr0_el1, view_ttbr0(v, asid));
++    __asm__ volatile("isb");
++}
++
+ static void view_activate_core(View *v) {
+     View *old = view_current();
+     if (old == v)
+@@ -2334,10 +2350,7 @@
+     u32 vi = (u32)(v - views);
+     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
+     pic_sync_vcpu_epoch(vi);
+-    WSR(ttbr0_el1, view_ttbr0(v, asid));
+-    if (old->ttbr1 != v->ttbr1)
+-        WSR(ttbr1_el1, v->ttbr1);
+-    __asm__ volatile("isb");
++    view_load_ttbrs(v, asid, old->ttbr1 != v->ttbr1);
+ }
+ 
+ // Fast ring switch between already-pinned same-CR3 kernel/user views (skipping FEX checks on legacy32 & redundant TTBR1 writes).
+@@ -2361,10 +2374,7 @@
+     c->x[R_HASH] = v->hash_va;
+     __atomic_store_n(&c->view, vi, __ATOMIC_SEQ_CST);
+     pic_sync_vcpu_epoch(vi);
+-    WSR(ttbr0_el1, view_ttbr0(v, asid));
+-    if (__builtin_expect(old->ttbr1 != v->ttbr1, 0))
+-        WSR(ttbr1_el1, v->ttbr1);
+-    __asm__ volatile("isb");
++    view_load_ttbrs(v, asid, old->ttbr1 != v->ttbr1);
+     if (!(mode & 8u))
+         fex_l1_sync_view(vi, mode);
+ }
+@@ -6665,28 +6675,32 @@
+ static u32 notes_applying; // a vCPU took notes off the ring, or is at the lists, and may not have applied all: others have to wait for it
+ // Page tables and code that a vCPU is writing on TCG, or has written there before it came back here just now. It may have cleared an entry and let go of
+ // the lock around it, so whoever flushes a translation after that has to find it gone here too. What the frames held before stays usable until then, as in
+-// a real TLB. Every way out of the monitor leads through here, and so do an invlpg, a CR3 write, an interrupt and a flush hypercall.
+-static void tcg_written_sync(void) {
++// a real TLB: page tables are looked at when the guest flushes, by invlpg, a control register or a hypercall, and when the vCPU that wrote them is back.
++// Not at every way out of the monitor. The list stands until its vCPU is back, so each look drops the frame's shadow again; a store that faults for want of
++// that shadow then never gets done, and when the other vCPU in turn waits for this one to stop at a boundary, both wait for ever.
++// Returns whether it dropped anything.
++static bool tcg_written_sync(u8 kinds) {
+     bool locked = false;
+     for (u32 i = 0; i < c0->vcpu_count && i < MAX_VCPUS; i++) {
+         EngineCtx *vc = (EngineCtx *)(PRIV_VA + OFF_CTX + (u64)i * CTX_SLOT);
+         u32 n = __atomic_load_n(&vc->tcg_written_count, __ATOMIC_ACQUIRE);
+         for (u32 k = 0; k < n && k < TCG_WRITTEN_MAX; k++) {
+             u32 fr = __atomic_load_n(&vc->tcg_written[k], __ATOMIC_RELAXED);
+-            if (fr >= c->ram_size >> 12 || !(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & (PI_PT | PI_CODE)))
++            if (fr >= c->ram_size >> 12 || !(__atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & kinds))
+                 continue;
+             if (!locked) {
+                 mon_lock();
+                 __atomic_store_n(&notes_applying, 1, __ATOMIC_SEQ_CST);
+             }
+             locked = true;
+-            frame_changed(fr, __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE));
++            frame_changed(fr, __atomic_load_n(&page_info[fr], __ATOMIC_ACQUIRE) & kinds);
+         }
+     }
+     if (locked) {
+         __atomic_store_n(&notes_applying, 0, __ATOMIC_RELEASE);
+         mon_unlock();
+     }
++    return locked;
+ }
+ 
+ // A vCPU on TCG has translations in QEMU's TLB, which nothing here reaches. It drops them all when it leaves the engine, so a flush for all vCPUs is
+@@ -6787,7 +6801,7 @@
+ 
+ static void notes_drain(void) {
+     if (__atomic_load_n(&c0->tcg_writers, __ATOMIC_ACQUIRE))
+-        tcg_written_sync();
++        tcg_written_sync(PI_PT | PI_CODE);
+     ring_drain();
+     if (c->tcg_written_count) { // this vCPU's stores are done and all worked in, also those of a list that had been full, which came as notes
+         __atomic_store_n(&c->tcg_written_count, 0, __ATOMIC_RELEASE);
+@@ -6853,11 +6867,22 @@
+     exit_check(false, false);
+ }
+ 
++// HC_IRQ drops the IRQ line. A kick that comes after this vCPU has looked for work, but before that call, loses its IRQ there. Nothing would bring the vCPU back
++// here until its next trap, and whoever wants it to stop waits that long, with every other vCPU: for ever, if the code it is in never traps. So after an HC_IRQ
++// this asks once more what a kick can be for. Each of these is gone after another look, so it ends.
++static bool kick_unseen(void) {
++    return c->stop_requested || (c->hybrid && (c->direct_flush || apic_host_irr_any() || __atomic_load_n(&c0->note_overflow, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&c0->note_head, __ATOMIC_ACQUIRE) != __atomic_load_n(&c0->note_tail, __ATOMIC_ACQUIRE)));
++}
++
+ // Called on every way out of the monitor. If an interrupt is due and the pc is at an x86 boundary, take it. Otherwise step ARM
+ // instructions until it is: one trap per ARM word, only while an interrupt waits. Costs nothing when none does.
+ static void exit_check(bool after_sync_progress, bool refresh_host_irq) {
+     stack_check();
++    const bool was_stepping = c->stepping;
++    bool line_dropped;
+ again:
++    line_dropped = false;
+     if (__atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED) != me->rs_epoch) { // shortcut: one load, and at one vCPU it never differs
+         me->rs_epoch = __atomic_load_n(&rs_epoch_shared, __ATOMIC_RELAXED);
+         reset_my_return_stacks();
+@@ -6877,7 +6902,18 @@
+         mon_unlock();
+     }
+     if (c->hybrid) {
+-        notes_drain();
++        if (me->flush_due) {
++            me->flush_due = 0;
++            notes_drain();
++        } else {
++            // Code needs no flush on x86, so it is looked at on the way out, but not on the way to a boundary that somebody waits for, and not twice in a row when
++            // blocks were dropped: the vCPU that wrote the page may have stopped in hlt, and a block that is translated again must get to run before it goes again.
++            if (me->code_dropped || c->stop_requested || was_stepping)
++                me->code_dropped = false;
++            else if (__atomic_load_n(&c0->tcg_writers, __ATOMIC_ACQUIRE))
++                me->code_dropped = tcg_written_sync(PI_CODE);
++            ring_drain();
++        }
+         if (apic_host_irr_any())
+             apic_merge_host();
+     }
+@@ -6888,8 +6924,11 @@
+         apic_vector = apic_ready_vector();
+     bool waiting = if_open && (apic_vector || c->irq_pending || (c->hybrid && c->irq_line));
+     if (!stop_now && !waiting && !me->shadow_stepping && !(if_open && refresh_host_irq)) {
+-        if (refresh_host_irq)
++        if (refresh_host_irq) {
+             sync_host_irq(false);
++            refresh_host_irq = false;
++            goto again; // see kick_unseen; a device's interrupt may have come too
++        }
+         return; // none waiting, or masked: sti, popf and iret come back through here
+     }
+     bool exact, found;
+@@ -6923,16 +6962,21 @@
+         if (refresh_host_irq) {
+             sync_host_irq(false); // drop HVF virtual IRQ line without BQL; fast-IPI delivers in EL1
+             refresh_host_irq = false;
++            line_dropped = true;
+             stop_now = c->stop_requested;
+         }
+     } else if (refresh_host_irq || (c->hybrid && can_acknowledge && !c->irq_pending && c->irq_line)) {
+         sync_host_irq(can_acknowledge);
+         refresh_host_irq = false;
++        line_dropped = true;
+         stop_now = c->stop_requested;
+     }
+     waiting = if_open && (apic_vector || c->irq_pending || (c->hybrid && c->irq_line));
+-    if (!stop_now && !waiting)
++    if (!stop_now && !waiting) {
++        if (line_dropped && kick_unseen())
++            goto again;
+         return;
++    }
+     if (found && exact) {
+         // A vector already taken from QEMU's APIC goes first: the stop comes at its handler. QEMU counts it as in service and does not know that
+         // the handler has not begun, so TCG would let a more important one in before it, and this one would then run on top of that one's handler.
+@@ -6956,8 +7000,11 @@
+             goto again;
+         }
+         if (rip != c->irq_shadow_rip) {
+-            if (!waiting || (!apic_vector && !c->irq_pending))
++            if (!waiting || (!apic_vector && !c->irq_pending)) {
++                if (line_dropped && kick_unseen())
++                    goto again;
+                 return;
++            }
+             irq_deliver_now(rip, (c->hybrid && c->irq_pending) ? 0 : apic_vector);
+             after_sync_progress = false;
+             goto again;
+@@ -10137,6 +10184,7 @@
+                 }
+                 break;
+             case SVC_MOV_CR_WRITE:
++                me->flush_due = 1;
+                 do_mov_cr_write();
+                 break;
+             case SVC_MOV_DR_READ:
+@@ -10148,6 +10196,7 @@
+             case SVC_INVLPG:
+             case SVC_INVPCID:
+             case SVC_WBINVD:
++                me->flush_due = 1;
+                 break; // the shadow is always in step: see the CR3 note. With stores on TCG, exit_check sees to it
+             case SVC_CLTS: {
+                 if (c->clts_on_host)
+@@ -10621,9 +10670,7 @@
+     c->rs_top = view_rs_top(c->view);
+     c->x[R_HASH] = v->hash_va;
+     c->x[R_CTX] = (u64)c;
+-    WSR(ttbr0_el1, view_ttbr0(v, asid_switch(v)));
+-    WSR(ttbr1_el1, v->ttbr1);
+-    __asm__ volatile("isb");
++    view_load_ttbrs(v, asid_switch(v), true);
+     mxcsr_apply(c->hybrid ? c->resume_mxcsr : 0x1F80);
+     if (!cpu_index()) {
+         // Measure the FPCR and ISA extensions Hypervisor actually exposes, not the host model.

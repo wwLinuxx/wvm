@@ -1,0 +1,8 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        { "label": "WVM: build", "type": "shell", "command": "./make.sh", "group": { "kind": "build", "isDefault": true }, "problemMatcher": "$gcc" },
+        { "label": "WVM: engine tests", "type": "shell", "command": "./make.sh test", "group": { "kind": "test", "isDefault": true }, "problemMatcher": [] },
+        { "label": "WVM: install (dry run)", "type": "shell", "command": "./install.sh --dry-run", "problemMatcher": [] }
+    ]
+}

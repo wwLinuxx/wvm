@@ -1,0 +1,129 @@
+diff --git a/Source/vendor/qemu/ui/cocoa.m b/Source/vendor/qemu/ui/cocoa.m
+index f7a8bc9e..7ca23ee5 100644
+--- a/Source/vendor/qemu/ui/cocoa.m
++++ b/Source/vendor/qemu/ui/cocoa.m
+@@ -308,6 +308,9 @@ - (void) selectConsoleLocked:(unsigned int)index
+         return;
+     }
+ 
++    if (!kbd) {
++        return;
++    }
+     qemu_console_unregister_listener(&dcl);
+     qkbd_state_switch_console(kbd, con);
+     qemu_console_register_listener(con, &dcl, &dcl_ops);
+@@ -508,12 +511,6 @@ - (NSSize) screenSafeAreaSize
+ 
+ - (void) resizeWindow
+ {
+-    if (dcl.con && qemu_console_ui_info_supported(dcl.con) &&
+-        ([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+-        /* A native-resize guest follows the view, rather than constraining it. */
+-        [[self window] setResizeIncrements:NSMakeSize(1, 1)];
+-        return;
+-    }
+     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+ 
+     if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+@@ -526,7 +523,17 @@ - (void) resizeWindow
+         [[self window] setContentSize:[self fixAspectRatio:[self screenSafeAreaSize]]];
+         [[self window] center];
+     } else {
+-        [[self window] setContentSize:[self fixAspectRatio:[self frame].size]];
++        static BOOL sized;
++        NSSize want = [self frame].size;
++        if (!sized && screen.width >= 1600) {
++            NSSize room = [[[self window] screen] visibleFrame].size;
++            want = NSMakeSize(room.width * 0.92, (room.height - 40) * 0.92);
++        }
++        [[self window] setContentSize:[self fixAspectRatio:want]];
++        if (!sized && screen.width >= 1600) {
++            sized = YES;
++            [[self window] center];
++        }
+     }
+ }
+ 
+@@ -586,7 +593,9 @@ - (void) updateUIInfoLocked
+                 info.width,info.height);
+     }
+ 
+-    qemu_console_set_ui_info(dcl.con, &info, TRUE);
++    if (getenv("VM_FOLLOW_WINDOW")) {
++        qemu_console_set_ui_info(dcl.con, &info, TRUE);
++    }
+ }
+ 
+ #pragma clang diagnostic pop
+@@ -781,6 +790,9 @@ - (bool) handleEventLocked:(NSEvent *)event
+ {
+     /* Return true if we handled the event, false if it should be given to OSX */
+     COCOA_DEBUG("QemuCocoaView: handleEvent\n");
++    if (!kbd) {
++        return false; /* the display is already being torn down */
++    }
+     InputButton button;
+     unsigned int keycode;
+     NSUInteger modifiers = [event modifierFlags];
+@@ -1029,12 +1041,13 @@ - (void) handleMouseEvent:(NSEvent *)event
+ 
+     with_bql(^{
+         if (isAbsoluteEnabled) {
+-            CGFloat d = (CGFloat)screen.height / [self frame].size.height;
++            CGFloat dx = (CGFloat)screen.width / [self frame].size.width;
++            CGFloat dy = (CGFloat)screen.height / [self frame].size.height;
+             NSPoint p = [event locationInWindow];
+ 
+             /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x * d, 0, screen.width);
+-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y * d, 0, screen.height);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x * dx, 0, screen.width);
++            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y * dy, 0, screen.height);
+         } else {
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
+             qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
+@@ -1169,7 +1182,9 @@ - (QEMUScreen) gscreen {return screen;}
+ - (void) raiseAllKeys
+ {
+     with_bql(^{
+-        qkbd_state_lift_all_keys(kbd);
++        if (kbd) {
++            qkbd_state_lift_all_keys(kbd);
++        }
+     });
+ }
+ 
+@@ -1574,16 +1589,28 @@ - (void)changeDeviceMedia:(id)sender
+ /* Verifies if the user really wants to quit */
+ - (BOOL)verifyQuit
+ {
++    /*
++     * Ending the process is like pulling the power cord. Offer a clean guest
++     * shutdown first; QEMU exits by itself once the guest has powered off.
++     */
+     NSAlert *alert = [NSAlert new];
+     [alert autorelease];
+-    [alert setMessageText: @"Are you sure you want to quit QEMU?"];
++    [alert setMessageText: @"Shut Windows down?"];
++    [alert setInformativeText: @"Shut Down closes Windows properly; the window disappears when it is done. "
++                                "Force Quit is like pulling the power cord and can damage files."];
++    [alert addButtonWithTitle: @"Shut Down"];
+     [alert addButtonWithTitle: @"Cancel"];
+-    [alert addButtonWithTitle: @"Quit"];
+-    if([alert runModal] == NSAlertSecondButtonReturn) {
+-        return YES;
+-    } else {
++    NSButton *force = [alert addButtonWithTitle: @"Force Quit"];
++    [force setHasDestructiveAction: YES];
++    [force setKeyEquivalent: @""];
++    NSModalResponse r = [alert runModal];
++    if (r == NSAlertFirstButtonReturn) {
++        with_bql(^{
++            qemu_system_powerdown_request();
++        });
+         return NO;
+     }
++    return r == NSAlertThirdButtonReturn;
+ }
+ 
+ /* The action method for the About menu item */

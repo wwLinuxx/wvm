@@ -1,0 +1,29 @@
+--- a/src/engine/Sources/Engine/Engine.swift
++++ b/src/engine/Sources/Engine/Engine.swift
+@@ -584,6 +584,8 @@
+     static let hvSharedVersion: UInt32 = 1
+     static let hvCpuBaseOffset = 64
+     static let hvCpuStride = 192
++
++    static let plainCPUID = ProcessInfo.processInfo.environment["WVM_PLAIN_CPUID"] == "1"
+ 
+     private func initHyperVSharedBlock() {
+         let base = priv + Self.hvSharedOffset
+@@ -1062,10 +1064,13 @@
+                 machine?.writeMSR(UInt32(truncatingIfNeeded: c.pointee.req_a.0), value: c.pointee.req_a.1) ?? false
+             c.pointee.req_r.1 = ok ? 0 : 1
+         case Int(HC_CPUID):
+-            let v =
+-                machine?.cpuid(
+-                    leaf: UInt32(truncatingIfNeeded: c.pointee.req_a.0),
+-                    subleaf: UInt32(truncatingIfNeeded: c.pointee.req_a.1)) ?? (0, 0, 0, 0)
++            // With WVM_PLAIN_CPUID=1 a program sees the processor of an ordinary PC. The kernel of the guest still sees the
++            // Hyper-V interface, which it needs for its clock and timers. QEMU's helper_cpuid does the same.
++            let program = Self.plainCPUID && c.pointee.cpl == 3
++            var leaf = UInt32(truncatingIfNeeded: c.pointee.req_a.0)
++            if program, (0x4000_0000 ..< 0x8000_0000).contains(leaf) { leaf = 0x3FFF_FFFF } // answered like the last leaf
++            var v = machine?.cpuid(leaf: leaf, subleaf: UInt32(truncatingIfNeeded: c.pointee.req_a.1)) ?? (0, 0, 0, 0)
++            if program, leaf == 1 { v.2 &= ~(1 << 31) }
+             c.pointee.req_r = (UInt64(v.0), UInt64(v.1), UInt64(v.2), UInt64(v.3))
+         case Int(HC_HLT):
+             guard let machine else { throw EngineError.stop("hlt with no machine attached") }

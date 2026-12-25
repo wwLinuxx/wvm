@@ -1,0 +1,436 @@
+--- a/src/qemu/qapi/ui.json
++++ b/src/qemu/qapi/ui.json
+@@ -1074,12 +1074,17 @@
+ # @button: Which button this event is for.
+ #
+ # @down: True for key-down and false for key-up events.
++#
++# @distance: with a wheel button, how far the wheel turns, in 1/120
++#     of a click.  Default is 120.  Devices without a fine wheel turn
++#     by one click.  (Since 11.1)
+ #
+ # Since: 2.0
+ ##
+ { 'struct'  : 'InputBtnEvent',
+   'data'  : { 'button'  : 'InputButton',
+-              'down'    : 'bool' } }
++              'down'    : 'bool',
++              '*distance' : 'int' } }
+ 
+ ##
+ # @InputMoveEvent:
+--- a/src/qemu/include/ui/input.h
++++ b/src/qemu/include/ui/input.h
+@@ -43,6 +43,8 @@
+     uint32_t               mask;
+     QemuInputHandlerEvent  event;
+     QemuInputHandlerSync   sync;
++    /* Looks at InputBtnEvent.distance; the others only get whole clicks. */
++    bool                   fine_scroll;
+     /* Optional atomic QMP keyboard-batch preflight; must not mutate state. */
+     bool (*can_queue_keys)(DeviceState *dev, InputEventList *events);
+ };
+@@ -71,7 +73,10 @@
+ int qemu_input_linux_to_scancode(unsigned int lnx, bool down, int *codes);
+ int qemu_input_linux_to_qcode(unsigned int lnx);
+ 
++#define INPUT_SCROLL_CLICK     120
+ void qemu_input_queue_btn(QemuConsole *src, InputButton btn, bool down);
++/* Scrolls by value / INPUT_SCROLL_CLICK clicks, up or right when positive. */
++void qemu_input_queue_scroll(QemuConsole *src, InputAxis axis, int value);
+ void qemu_input_update_buttons(QemuConsole *src, uint32_t *button_map,
+                                uint32_t button_old, uint32_t button_new);
+ 
+--- a/src/qemu/include/hw/input/hid.h
++++ b/src/qemu/include/hw/input/hid.h
+@@ -24,8 +24,17 @@
+     int mouse_grabbed;
+     /* Separate optional migration subsection: preserve the old queue ABI. */
+     int32_t horizontal[QUEUE_LENGTH];
++    /*
++     * Tablet: the wheels count in 1/120 of a click (dz and horizontal). This is
++     * the feature report by which the guest asks to get them that way.
++     */
++    uint8_t resolution;
+ } HIDMouseState;
+ 
++/* Resolution multipliers in the tablet's feature report, two bits each. */
++#define HID_FINE_WHEEL  0x03
++#define HID_FINE_PAN    0x0c
++
+ typedef struct HIDKeyboardState {
+     uint32_t keycodes[QUEUE_LENGTH];
+     uint16_t modifiers;
+--- a/src/qemu/ui/input.c
++++ b/src/qemu/ui/input.c
+@@ -464,6 +464,44 @@
+     };
+ 
+     qemu_input_event_send(src, &evt);
++}
++
++void qemu_input_queue_scroll(QemuConsole *src, InputAxis axis, int value)
++{
++    static int rest[INPUT_AXIS__MAX];
++    QemuInputHandlerState *s = qemu_input_find_handler(INPUT_EVENT_MASK_BTN,
++                                                       src);
++    bool fine = s && s->handler->fine_scroll;
++    QemuInputEvent evt = { .type = INPUT_EVENT_KIND_BTN };
++    int clicks = 1;
++
++    if (!fine) {
++        /* A change of direction starts anew. */
++        rest[axis] = (rest[axis] < 0) == (value < 0) ? rest[axis] + value
++                                                     : value;
++        clicks = abs(rest[axis]) / INPUT_SCROLL_CLICK;
++        rest[axis] %= INPUT_SCROLL_CLICK;
++    }
++    if (axis == INPUT_AXIS_X) {
++        evt.btn.button = value < 0 ? INPUT_BUTTON_WHEEL_LEFT
++                                   : INPUT_BUTTON_WHEEL_RIGHT;
++    } else {
++        evt.btn.button = value < 0 ? INPUT_BUTTON_WHEEL_DOWN
++                                   : INPUT_BUTTON_WHEEL_UP;
++    }
++    evt.btn.has_distance = fine;
++    evt.btn.distance = abs(value);
++    if (!value) {
++        return;
++    }
++    for (; clicks > 0; clicks--) {
++        evt.btn.down = true;
++        qemu_input_event_send(src, &evt);
++        qemu_input_event_sync();
++        evt.btn.down = false;
++        qemu_input_event_send(src, &evt);
++        qemu_input_event_sync();
++    }
+ }
+ 
+ void qemu_input_update_buttons(QemuConsole *src, uint32_t *button_map,
+--- a/src/qemu/hw/input/hid.c
++++ b/src/qemu/hw/input/hid.c
+@@ -145,17 +145,21 @@
+ 
+     case INPUT_EVENT_KIND_BTN:
+         if (evt->btn.down) {
++            int step = hs->kind != HID_TABLET ? 1
++                     : evt->btn.has_distance ? evt->btn.distance
++                                             : INPUT_SCROLL_CLICK;
++
+             e->buttons_state |= bmap[evt->btn.button];
+             if (evt->btn.button == INPUT_BUTTON_WHEEL_UP) {
+-                e->dz--;
++                e->dz -= step;
+             } else if (evt->btn.button == INPUT_BUTTON_WHEEL_DOWN) {
+-                e->dz++;
++                e->dz += step;
+             } else if (hs->kind == HID_TABLET &&
+                        evt->btn.button == INPUT_BUTTON_WHEEL_LEFT) {
+-                hs->ptr.horizontal[(hs->head + hs->n) & QUEUE_MASK]--;
++                hs->ptr.horizontal[(hs->head + hs->n) & QUEUE_MASK] -= step;
+             } else if (hs->kind == HID_TABLET &&
+                        evt->btn.button == INPUT_BUTTON_WHEEL_RIGHT) {
+-                hs->ptr.horizontal[(hs->head + hs->n) & QUEUE_MASK]++;
++                hs->ptr.horizontal[(hs->head + hs->n) & QUEUE_MASK] += step;
+             }
+         } else {
+             e->buttons_state &= ~bmap[evt->btn.button];
+@@ -386,7 +390,7 @@
+ 
+ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
+ {
+-    int dx, dy, dz, horizontal, l;
++    int dx, dy, dz, horizontal, l, unit = 1, pan_unit = 1, limit = 127;
+     int index;
+     HIDPointerEvent *e;
+ 
+@@ -408,19 +412,30 @@
+         dx = e->xdx;
+         dy = e->ydy;
+     }
+-    dz = int_clamp(e->dz, -127, 127);
+-    e->dz -= dz;
+-    /* Tablet reports have a seventh byte for HID Consumer AC Pan. Do not
++    if (hs->kind == HID_TABLET) {
++        unit = hs->ptr.resolution & HID_FINE_WHEEL ? 1 : INPUT_SCROLL_CLICK;
++        pan_unit = hs->ptr.resolution & HID_FINE_PAN ? 1 : INPUT_SCROLL_CLICK;
++        limit = 32767;
++    }
++    dz = int_clamp(e->dz / unit, -limit, limit);
++    e->dz -= dz * unit;
++    /* Tablet reports have an eighth byte for HID Consumer AC Pan. Do not
+      * consume motion which a short control transfer cannot actually carry. */
+-    horizontal = hs->kind == HID_TABLET && len >= 7 ?
+-        int_clamp(hs->ptr.horizontal[index & QUEUE_MASK], -127, 127) : 0;
+-    hs->ptr.horizontal[index & QUEUE_MASK] -= horizontal;
++    horizontal = hs->kind == HID_TABLET && len >= 8 ?
++        int_clamp(hs->ptr.horizontal[index & QUEUE_MASK] / pan_unit,
++                  -127, 127) : 0;
++    hs->ptr.horizontal[index & QUEUE_MASK] -= horizontal * pan_unit;
+ 
+     if (hs->n &&
+-        !e->dz &&
+-        !hs->ptr.horizontal[index & QUEUE_MASK] &&
++        !(e->dz / unit) &&
++        !(hs->ptr.horizontal[index & QUEUE_MASK] / pan_unit) &&
+         (hs->kind == HID_TABLET || (!e->xdx && !e->ydy))) {
+-        /* that deals with this event */
++        /* that deals with this event; less than a click goes to the next one */
++        hs->ptr.queue[(index + 1) & QUEUE_MASK].dz += e->dz;
++        e->dz = 0;
++        hs->ptr.horizontal[(index + 1) & QUEUE_MASK] +=
++            hs->ptr.horizontal[index & QUEUE_MASK];
++        hs->ptr.horizontal[index & QUEUE_MASK] = 0;
+         QUEUE_INCR(hs->head);
+         hs->n--;
+     }
+@@ -461,9 +476,12 @@
+             buf[l++] = dy >> 8;
+         }
+         if (len > l) {
+-            buf[l++] = dz;
++            buf[l++] = dz & 0xff;
+         }
+         if (len > l) {
++            buf[l++] = dz >> 8;
++        }
++        if (len > l) {
+             buf[l++] = horizontal;
+         }
+         break;
+@@ -534,6 +552,7 @@
+     case HID_TABLET:
+         memset(hs->ptr.queue, 0, sizeof(hs->ptr.queue));
+         memset(hs->ptr.horizontal, 0, sizeof(hs->ptr.horizontal));
++        hs->ptr.resolution = 0;
+         break;
+     }
+     hs->head = 0;
+@@ -569,6 +588,7 @@
+     .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
+     .event = hid_pointer_event,
+     .sync  = hid_pointer_sync,
++    .fine_scroll = true,
+ };
+ 
+ void hid_init(HIDState *hs, int kind, HIDEventFunc event)
+@@ -653,6 +673,24 @@
+     .needed = hid_horizontal_needed,
+     .fields = (const VMStateField[]) {
+         VMSTATE_INT32_ARRAY(ptr.horizontal, HIDState, QUEUE_LENGTH),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static bool hid_resolution_needed(void *opaque)
++{
++    HIDState *s = opaque;
++
++    return s->kind == HID_TABLET && s->ptr.resolution;
++}
++
++static const VMStateDescription vmstate_hid_resolution = {
++    .name = "HIDPointerDevice/wheel-resolution",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = hid_resolution_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8(ptr.resolution, HIDState),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -673,6 +711,7 @@
+     },
+     .subsections = (const VMStateDescription * const []) {
+         &vmstate_hid_horizontal,
++        &vmstate_hid_resolution,
+         NULL
+     }
+ };
+--- a/src/qemu/hw/usb/dev-hid.c
++++ b/src/qemu/hw/usb/dev-hid.c
+@@ -36,6 +36,9 @@
+ #include "hw/core/qdev-properties.h"
+ #include "qom/object.h"
+ 
++/* The high byte of wValue in GET_REPORT and SET_REPORT */
++#define HID_REPORT_FEATURE 3
++
+ struct USBHIDState {
+     USBDevice dev;
+     USBEndpoint *intr;
+@@ -141,6 +144,8 @@
+     },
+ };
+ 
++#define TABLET_REPORT_LEN 131
++
+ static const USBDescIface desc_iface_tablet = {
+     .bInterfaceNumber              = 0,
+     .bNumEndpoints                 = 1,
+@@ -157,7 +162,7 @@
+                 0x00,          /*  u8  country_code */
+                 0x01,          /*  u8  num_descriptors */
+                 USB_DT_REPORT, /*  u8  type: Report */
+-                83, 0,         /*  u16 len, including horizontal AC Pan */
++                TABLET_REPORT_LEN, 0, /*  u16 len */
+             },
+         },
+     },
+@@ -187,7 +192,7 @@
+                 0x00,          /*  u8  country_code */
+                 0x01,          /*  u8  num_descriptors */
+                 USB_DT_REPORT, /*  u8  type: Report */
+-                83, 0,         /*  u16 len, including horizontal AC Pan */
++                TABLET_REPORT_LEN, 0, /*  u16 len */
+             },
+         },
+     },
+@@ -514,23 +519,52 @@
+     0x95, 0x02,		/*     Report Count (2) */
+     0x81, 0x02,		/*     Input (Data, Variable, Absolute) */
+     0x05, 0x01,		/*     Usage Page (Generic Desktop) */
+-    0x09, 0x38,		/*     Usage (Wheel) */
+-    0x15, 0x81,		/*     Logical Minimum (-0x7f) */
+-    0x25, 0x7f,		/*     Logical Maximum (0x7f) */
+-    0x35, 0x00,		/*     Physical Minimum (same as logical) */
+-    0x45, 0x00,		/*     Physical Maximum (same as logical) */
+-    0x75, 0x08,		/*     Report Size (8) */
+-    0x95, 0x01,		/*     Report Count (1) */
+-    0x81, 0x06,		/*     Input (Data, Variable, Relative) */
+-    0x05, 0x0c,         /*     Usage Page (Consumer) */
+-    0x0a, 0x38, 0x02,   /*     Usage (AC Pan) */
+-    0x95, 0x01,         /*     Report Count (1), signed 8-bit relative */
+-    0x81, 0x06,         /*     Input (Data, Variable, Relative) */
++    /*
++     * Both wheels can count in 1/120 of a click. A guest that knows about it
++     * turns it on with the feature report (Windows since Vista, Linux since
++     * 5.0); without that one count stays one click.
++     */
++    0xa1, 0x02,		/*     Collection (Logical) */
++    0x09, 0x48,		/*       Usage (Resolution Multiplier) */
++    0x15, 0x00,		/*       Logical Minimum (0) */
++    0x25, 0x01,		/*       Logical Maximum (1) */
++    0x35, 0x01,		/*       Physical Minimum (1) */
++    0x45, 0x78,		/*       Physical Maximum (120) */
++    0x75, 0x02,		/*       Report Size (2) */
++    0x95, 0x01,		/*       Report Count (1) */
++    0xb1, 0x02,		/*       Feature (Data, Variable, Absolute) */
++    0x09, 0x38,		/*       Usage (Wheel) */
++    0x16, 0x01, 0x80,	/*       Logical Minimum (-0x7fff) */
++    0x26, 0xff, 0x7f,	/*       Logical Maximum (0x7fff) */
++    0x35, 0x00,		/*       Physical Minimum (same as logical) */
++    0x45, 0x00,		/*       Physical Maximum (same as logical) */
++    0x75, 0x10,		/*       Report Size (16) */
++    0x81, 0x06,		/*       Input (Data, Variable, Relative) */
++    0xc0,		/*     End Collection */
++    0xa1, 0x02,		/*     Collection (Logical) */
++    0x09, 0x48,		/*       Usage (Resolution Multiplier) */
++    0x15, 0x00,		/*       Logical Minimum (0) */
++    0x25, 0x01,		/*       Logical Maximum (1) */
++    0x35, 0x01,		/*       Physical Minimum (1) */
++    0x45, 0x78,		/*       Physical Maximum (120) */
++    0x75, 0x02,		/*       Report Size (2) */
++    0xb1, 0x02,		/*       Feature (Data, Variable, Absolute) */
++    0x35, 0x00,		/*       Physical Minimum (same as logical) */
++    0x45, 0x00,		/*       Physical Maximum (same as logical) */
++    0x75, 0x04,		/*       Report Size (4) */
++    0xb1, 0x01,		/*       Feature (Constant) */
++    0x05, 0x0c,         /*       Usage Page (Consumer) */
++    0x0a, 0x38, 0x02,   /*       Usage (AC Pan) */
++    0x15, 0x81,		/*       Logical Minimum (-0x7f) */
++    0x25, 0x7f,		/*       Logical Maximum (0x7f) */
++    0x75, 0x08,		/*       Report Size (8) */
++    0x81, 0x06,         /*       Input (Data, Variable, Relative) */
++    0xc0,		/*     End Collection */
+     0xc0,		/*   End Collection */
+     0xc0,		/* End Collection */
+ };
+ 
+-_Static_assert(sizeof(qemu_tablet_hid_report_descriptor) == 83,
++_Static_assert(sizeof(qemu_tablet_hid_report_descriptor) == TABLET_REPORT_LEN,
+                "USB tablet report-descriptor length must match both speeds");
+ 
+ static const uint8_t qemu_keyboard_hid_report_descriptor[] = {
+@@ -618,7 +652,10 @@
+         }
+         break;
+     case HID_GET_REPORT:
+-        if (hs->kind == HID_MOUSE || hs->kind == HID_TABLET) {
++        if (hs->kind == HID_TABLET && (value >> 8) == HID_REPORT_FEATURE) {
++            data[0] = hs->ptr.resolution;
++            p->actual_length = MIN(length, 1);
++        } else if (hs->kind == HID_MOUSE || hs->kind == HID_TABLET) {
+             p->actual_length = hid_pointer_poll(hs, data, length);
+         } else if (hs->kind == HID_KEYBOARD) {
+             p->actual_length = hid_keyboard_poll(hs, data, length);
+@@ -627,6 +664,10 @@
+     case HID_SET_REPORT:
+         if (hs->kind == HID_KEYBOARD) {
+             p->actual_length = hid_keyboard_write(hs, data, length);
++        } else if (hs->kind == HID_TABLET &&
++                   (value >> 8) == HID_REPORT_FEATURE && length >= 1) {
++            hs->ptr.resolution = data[0] & (HID_FINE_WHEEL | HID_FINE_PAN);
++            p->actual_length = 1;
+         } else {
+             goto fail;
+         }
+--- a/src/qemu/ui/cocoa.m
++++ b/src/qemu/ui/cocoa.m
+@@ -1225,6 +1225,11 @@
+              * Send wheel events to the guest regardless of window focus.
+              * This is in-line with standard Mac OS X UI behaviour.
+              */
++
++            if ([event hasPreciseScrollingDeltas]) { // trackpad, Magic Mouse
++                [self handlePreciseScroll:event];
++                return true;
++            }
+ 
+             /* Determine if this is a scroll up or scroll down event */
+             if ([event deltaY] != 0) {
+@@ -1251,7 +1256,43 @@
+             return false;
+     }
+ }
++
++/*
++ * A page in the guest moves as far as the fingers would move it on the Mac, with the same run-out: the Mac's own events, the ones after the
++ * fingers have left included, go on in 1/120 of a wheel click. Windows browsers scroll 100 pixels for a click.
++ */
++- (void) handlePreciseScroll:(NSEvent *)event
++{
++    static CGFloat rest;
++    static int axis; // of this gesture, as in the Mac's own views: 0 not known yet, 1 vertical, 2 horizontal
++    static NSEventModifierFlags keys;
++    NSEventModifierFlags now = [event modifierFlags] & (NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift |
++        NSEventModifierFlagCommand);
++    CGFloat dx = [event scrollingDeltaX], dy = [event scrollingDeltaY];
+ 
++    if ([event phase] & (NSEventPhaseMayBegin | NSEventPhaseBegan)) {
++        axis = 0;
++        rest = 0;
++    } else if ([event phase] == NSEventPhaseNone && [event momentumPhase] == NSEventPhaseNone) {
++        axis = 0; // a device without gestures
++    }
++    if ([event momentumPhase] == NSEventPhaseNone) {
++        keys = now;
++    } else if (keys != now) {
++        return; // Control pressed while the page runs out must not zoom it
++    }
++    if (!axis && (dx != 0 || dy != 0)) {
++        axis = fabs(dx) > fabs(dy) ? 2 : 1;
++    }
++    if (!axis || !([self frame].size.width > 0)) {
++        return;
++    }
++    rest += (axis == 1 ? dy : -dx) * screen.width / [self frame].size.width * INPUT_SCROLL_CLICK / 100;
++    int distance = (int)rest;
++    rest -= distance;
++    qemu_input_queue_scroll(dcl.con, axis == 1 ? INPUT_AXIS_Y : INPUT_AXIS_X, distance);
++}
++
+ - (void) handleMouseEvent:(NSEvent *)event button:(InputButton)button down:(bool)down
+ {
+     if (!isMouseGrabbed) {

@@ -1,0 +1,1078 @@
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/meson.build b/src/dxvk/meson.build
+--- a/src/dxvk/meson.build	2026-12-22 05:09:53
++++ b/src/dxvk/meson.build	2026-12-23 06:57:44
+@@ -210,6 +210,9 @@
+   command: ['git', 'describe', '--dirty=+'],
+   input:  'version.h.in',
+   output: 'version.h',
++  # The shader cache on disk is thrown away when this changes: count up after
++  # a change to how shaders are translated.
++  fallback: meson.project_version() + '-wvm1',
+ )
+ 
+ conf_data = configuration_data()
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_context.cpp b/src/dxvk/src/dxvk/dxvk_context.cpp
+--- a/src/dxvk/src/dxvk/dxvk_context.cpp	2026-12-22 05:10:25
++++ b/src/dxvk/src/dxvk/dxvk_context.cpp	2026-12-23 06:57:44
+@@ -5958,7 +5958,7 @@
+ 
+     // Create an image view that we can use to perform the clear
+     DxvkImageViewKey key = { };
+-    key.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    key.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+     key.usage = usageBit;
+     key.format = format;
+     key.aspects = region.dstSubresource.aspectMask;
+@@ -7757,7 +7757,7 @@
+       auto& entry = m_deferredClears[srcIndex];
+ 
+       if ((entry.imageView->image() == &image)
+-       && ((entry.clearAspects | entry.discardAspects) | subresources.aspectMask)
++       && ((entry.clearAspects | entry.discardAspects) & subresources.aspectMask)
+        && (vk::checkSubresourceRangeOverlap(entry.imageView->imageSubresources(), subresources))) {
+         clearBatch.add(batchClear(entry.imageView, -1, entry.discardAspects, entry.clearAspects, entry.clearValue));
+         srcIndex += 1u;
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_context.h b/src/dxvk/src/dxvk/dxvk_context.h
+--- a/src/dxvk/src/dxvk/dxvk_context.h	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_context.h	2026-12-23 06:57:44
+@@ -1190,7 +1190,7 @@
+       auto& scState = pipeline == VK_PIPELINE_BIND_POINT_GRAPHICS
+         ? m_state.gp.constants : m_state.cp.constants;
+ 
+-      uint32_t dirtyMask = bit::bcndcpy(&scState.data[index], data, count);
++      uint32_t dirtyMask = bit::bcndcpy(&scState.data[index], data, count) << index;
+ 
+       if (scState.mask & dirtyMask) {
+         m_flags.set(pipeline == VK_PIPELINE_BIND_POINT_GRAPHICS
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_cs.cpp b/src/dxvk/src/dxvk/dxvk_cs.cpp
+--- a/src/dxvk/src/dxvk/dxvk_cs.cpp	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_cs.cpp	2026-12-23 06:57:44
+@@ -192,6 +192,7 @@
+   
+   void DxvkCsThread::threadFunc() {
+     env::setThreadName("dxvk-cs");
++    env::setThreadInteractive();
+ 
+     // Local chunk queues, we use two queues and swap between
+     // them in order to potentially reduce lock contention.
+@@ -257,7 +258,7 @@
+             auto& counter = isHighPrio ? m_seqHighPrio : m_seqOrdered;
+             counter.store(entry.seq);
+ 
+-            m_condOnSync.notify_one();
++            m_condOnSync.notify_all();
+           }
+ 
+           // Immediately free the chunk to release
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_graphics.cpp b/src/dxvk/src/dxvk/dxvk_graphics.cpp
+--- a/src/dxvk/src/dxvk/dxvk_graphics.cpp	2026-12-22 05:10:25
++++ b/src/dxvk/src/dxvk/dxvk_graphics.cpp	2026-12-23 06:57:44
+@@ -2,13 +2,6 @@
+ 
+ #include "../util/util_time.h"
+ #include "../util/util_env.h"
+-#include <thread>
+-#include <fstream>
+-#include <iterator>
+-#include <mutex>
+-#include <vector>
+-#include <cstdio>
+-#include <cstdlib>
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_graphics.h"
+@@ -206,7 +199,7 @@
+         && a.offset     == b.offset;
+     }
+ 
+-    for (uint32_t i = 0; i < viDivisorInfo.vertexBindingDivisorCount; i++) {
++    for (uint32_t i = 0; i < viDivisorInfo.vertexBindingDivisorCount && eq; i++) {
+       const auto& a = viDivisors[i];
+       const auto& b = other.viDivisors[i];
+ 
+@@ -309,10 +302,6 @@
+     // mask for any attachment that the fragment shader does not write to.
+     uint32_t fsOutputMask = shaders.fs ? shaders.fs->metadata().outputs.computeMask() : 0u;
+ 
+-    // Dual-source blending can only write to one render target
+-    if (state.useDualSourceBlending())
+-      fsOutputMask &= 0x1;
+-
+     const VkColorComponentFlags rgbaWriteMask
+       = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+       | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+@@ -322,7 +311,10 @@
+ 
+     feedbackLoop = state.om.feedbackLoop();
+ 
+-    for (uint32_t i = 0; i < MaxNumRenderTargets; i++) {
++    // Dual-source blending can only write to one render target
++    uint32_t rtCount = state.useDualSourceBlending() ? 1u : uint32_t(MaxNumRenderTargets);
++
++    for (uint32_t i = 0; i < rtCount; i++) {
+       rtColorFormats[i] = state.rt.getColorFormat(i);
+ 
+       if (rtColorFormats[i]) {
+@@ -356,6 +348,19 @@
+               cbAttachments[i].colorBlendOp =
+                 std::exchange(cbAttachments[i].alphaBlendOp, VK_BLEND_OP_ADD);
+             }
++
++            // If we want to use dual-source blending but the the fragment shader does
++            // not export the second output, replace dual blend factos with zero.
++            if (!i && cbAttachments[i].blendEnable && !(fsOutputMask & 0x2u)) {
++              if (util::isDualSourceBlendFactor(cbAttachments[i].srcColorBlendFactor))
++                cbAttachments[i].srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
++              if (util::isDualSourceBlendFactor(cbAttachments[i].dstColorBlendFactor))
++                cbAttachments[i].dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
++              if (util::isDualSourceBlendFactor(cbAttachments[i].srcAlphaBlendFactor))
++                cbAttachments[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
++              if (util::isDualSourceBlendFactor(cbAttachments[i].dstAlphaBlendFactor))
++                cbAttachments[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
++            }
+           }
+         }
+       }
+@@ -1113,84 +1118,6 @@
+   }
+ 
+ 
+-  // Aero: persistent Vulkan pipeline cache. DXVK 3 has no state cache, so
+-  // every boot recompiled the same Metal pipelines through MoltenVK.
+-  // DXVK_PIPELINE_CACHE_FILE=<path> loads it at first use and rewrites it
+-  // (atomically) after every few new pipelines.
+-  static std::mutex           g_aeroCacheMutex;
+-  static VkPipelineCache      g_aeroCache   = VK_NULL_HANDLE;
+-  static std::atomic<uint32_t> g_aeroCacheNew = { 0u };
+-
+-  static const std::string& aeroCachePath() {
+-    static const std::string path = env::getEnvVar("DXVK_PIPELINE_CACHE_FILE");
+-    return path;
+-  }
+-
+-  static VkPipelineCache aeroPipelineCache(const Rc<vk::DeviceFn>& vk) {
+-    if (aeroCachePath().empty())
+-      return VK_NULL_HANDLE;
+-
+-    std::lock_guard lock(g_aeroCacheMutex);
+-
+-    if (!g_aeroCache) {
+-      std::vector<char> data;
+-      std::ifstream in(aeroCachePath(), std::ios::binary);
+-      if (in)
+-        data.assign(std::istreambuf_iterator<char>(in), {});
+-
+-      VkPipelineCacheCreateInfo info = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+-      info.initialDataSize = data.size();
+-      info.pInitialData    = data.empty() ? nullptr : data.data();
+-
+-      if (vk->vkCreatePipelineCache(vk->device(), &info, nullptr, &g_aeroCache)) {
+-        info.initialDataSize = 0;
+-        info.pInitialData    = nullptr;
+-        if (vk->vkCreatePipelineCache(vk->device(), &info, nullptr, &g_aeroCache))
+-          g_aeroCache = VK_NULL_HANDLE;
+-      }
+-
+-      Logger::info(str::format("AERO-PIPELINE-CACHE loaded ", data.size(), " bytes"));
+-    }
+-
+-    return g_aeroCache;
+-  }
+-
+-  static void aeroPipelineCacheSave(const Rc<vk::DeviceFn>& vk) {
+-    if (!g_aeroCache || (++g_aeroCacheNew % 4u) != 0u)
+-      return;
+-
+-    std::lock_guard lock(g_aeroCacheMutex);
+-    size_t size = 0;
+-
+-    if (vk->vkGetPipelineCacheData(vk->device(), g_aeroCache, &size, nullptr) || !size)
+-      return;
+-
+-    std::vector<char> data(size);
+-    if (vk->vkGetPipelineCacheData(vk->device(), g_aeroCache, &size, data.data()))
+-      return;
+-
+-    std::string tmp = aeroCachePath() + ".tmp";
+-    { std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+-      out.write(data.data(), std::streamsize(size)); }
+-    std::rename(tmp.c_str(), aeroCachePath().c_str());
+-  }
+-
+-
+-  static bool asyncPipelinesEnabled() {
+-    static const bool enabled = env::getEnvVar("DXVK_ASYNC_PIPELINES") == "1";
+-    return enabled;
+-  }
+-
+-
+-  static uint32_t asyncPipelineWaitMs() {
+-    static const uint32_t ms = [] {
+-      std::string v = env::getEnvVar("DXVK_ASYNC_WAIT_MS");
+-      return v.empty() ? 150u : uint32_t(std::strtoul(v.c_str(), nullptr, 10));
+-    }();
+-    return ms;
+-  }
+-
+-
+   DxvkGraphicsPipelineHandle DxvkGraphicsPipeline::getPipelineHandle(
+     const DxvkGraphicsPipelineStateInfo& state) {
+     DxvkGraphicsPipelineInstance* instance = this->findInstance(state);
+@@ -1209,26 +1136,12 @@
+         // a state cache worker and the current thread needs priority.
+         bool canCreateBasePipeline = this->canCreateBasePipeline(state);
+ 
+-        // Aero/vmvga: without graphics pipeline libraries (MoltenVK), a
+-        // cache miss compiles the full Metal pipeline right here and stalls
+-        // the caller (QEMU's main loop) for up to seconds. With
+-        // DXVK_ASYNC_PIPELINES=1, hand the compile to a worker, wait a short
+-        // budget, and skip the draw if it is still not ready.
+-        if (!canCreateBasePipeline && asyncPipelinesEnabled()) {
+-          instance = m_pipelines.add(state, VK_NULL_HANDLE, VK_NULL_HANDLE,
+-            computeAttachmentMask(state));
++        if (!canCreateBasePipeline) {
++          instance = m_pipelines.add(state, VK_NULL_HANDLE, VK_NULL_HANDLE, computeAttachmentMask(state));
+           m_stats->numGraphicsPipelines += 1;
+           lock.unlock();
+ 
+-          m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::High);
+-
+-          auto deadline = dxvk::high_resolution_clock::now()
+-            + std::chrono::milliseconds(asyncPipelineWaitMs());
+-
+-          while (!instance->fastHandle.load()
+-              && dxvk::high_resolution_clock::now() < deadline)
+-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+-
++          m_workers->compileGraphicsPipelineNow(this, state);
+           return instance->getHandle();
+         }
+ 
+@@ -1524,8 +1437,7 @@
+       flags.pNext = std::exchange(info.pNext, &flags);
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), aeroPipelineCache(vk), 1, &info, nullptr, &pipeline);
+-    if (!vr) aeroPipelineCacheSave(vk);
++    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+ 
+     if (vr && vr != VK_PIPELINE_COMPILE_REQUIRED_EXT)
+       Logger::err(str::format("DxvkGraphicsPipeline: Failed to create base pipeline: ", vr));
+@@ -1552,27 +1464,25 @@
+       // Pipeline doesn't exist yet. Compile it and write the status back last
+       // so that other threads can safely read the pipeline handle.
+       auto t0 = dxvk::high_resolution_clock::now();
++      DxvkPipelineCache::testDelay();
+       auto [status, handle] = createOptimizedPipeline(key);
+       auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+         dxvk::high_resolution_clock::now() - t0).count();
+ 
+       if (us >= 20000)
+-        Logger::warn(str::format("AERO-PIPELINE-COMPILE ", us / 1000, " ms",
+-          asyncPipelinesEnabled() ? " (async)" : " (sync)"));
++        Logger::warn(str::format("AERO-PIPELINE-COMPILE ", us / 1000, " ms"));
+ 
+       entry.first->second.pipeline = handle;
+       entry.first->second.status.store(status);
+ 
+       return handle;
+     } else {
+-      // Pipeline already exists. Busy-wait until status becomes something
+-      // other than VK_NOT_READY in order to avoid compiling the same pipeline
+-      // on multiple threads in parallel, which is problematic on some drivers.
+-      // This should be quite rare anyway.
+-      sync::spin(1000u, [&entry] {
+-        auto status = entry.first->second.status.load();
+-        return status != VK_NOT_READY;
+-      });
++      // Pipeline already exists. Wait until status becomes something other
++      // than VK_NOT_READY in order to avoid compiling the same pipeline on
++      // multiple threads in parallel, which is problematic on some drivers.
++      // This should be quite rare anyway, but it can take long: do not spin.
++      while (entry.first->second.status.load() == VK_NOT_READY)
++        std::this_thread::sleep_for(std::chrono::microseconds(200));
+ 
+       return entry.first->second.pipeline;
+     }
+@@ -1637,8 +1547,11 @@
+       flags.pNext = std::exchange(info.pNext, &flags);
+ 
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), aeroPipelineCache(vk), 1, &info, nullptr, &pipeline);
+-    if (!vr) aeroPipelineCacheSave(vk);
++    VkPipelineCache cache = m_manager->pipelineCache().handle();
++    VkResult vr = vk->vkCreateGraphicsPipelines(vk->device(), cache, 1, &info, nullptr, &pipeline);
++
++    if (!vr && cache)
++      m_manager->pipelineCache().notifyAdded();
+ 
+     if (vr != VK_SUCCESS) {
+       Logger::err(str::format("DxvkGraphicsPipeline: Failed to compile pipeline: ", vr));
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_graphics.h b/src/dxvk/src/dxvk/dxvk_graphics.h
+--- a/src/dxvk/src/dxvk/dxvk_graphics.h	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_graphics.h	2026-12-23 06:57:44
+@@ -383,7 +383,7 @@
+       result.type = DxvkGraphicsPipelineType::FastPipeline;
+       result.attachments = attachments;
+ 
+-      if (likely(fastHandle))
++      if (likely(result.handle))
+         return result;
+ 
+       result.handle = baseHandle.load();
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_hash.h b/src/dxvk/src/dxvk/dxvk_hash.h
+--- a/src/dxvk/src/dxvk/dxvk_hash.h	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_hash.h	2026-12-23 06:57:44
+@@ -8,7 +8,7 @@
+ 
+   struct DxvkEq {
+     template<typename T>
+-    size_t operator () (const T& a, const T& b) const {
++    bool operator () (const T& a, const T& b) const {
+       return a.eq(b);
+     }
+   };
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_instance.cpp b/src/dxvk/src/dxvk/dxvk_instance.cpp
+--- a/src/dxvk/src/dxvk/dxvk_instance.cpp	2026-12-22 05:10:25
++++ b/src/dxvk/src/dxvk/dxvk_instance.cpp	2026-12-23 06:57:44
+@@ -22,7 +22,8 @@
+   }
+ 
+ 
+-  DxvkInstance::DxvkInstance(const DxvkInstanceImportInfo& args, DxvkInstanceFlags flags) {
++  DxvkInstance::DxvkInstance(const DxvkInstanceImportInfo& args, DxvkInstanceFlags flags)
++  : m_flags(flags) {
+     Logger::info(str::format("Game: ", env::getExeName()));
+     Logger::info(str::format("DXVK: ", DXVK_VERSION));
+     Logger::info(str::format("Build: ", DXVK_TARGET, " ", DXVK_COMPILER, " ", DXVK_COMPILER_VERSION));
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_instance.h b/src/dxvk/src/dxvk/dxvk_instance.h
+--- a/src/dxvk/src/dxvk/dxvk_instance.h	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_instance.h	2026-12-23 06:57:44
+@@ -190,6 +190,14 @@
+     DxvkDebugFlags debugFlags() const {
+       return m_debugFlags;
+     }
++
++    /**
++     * \brief Instance flags
++     * \returns What the instance was created with
++     */
++    DxvkInstanceFlags flags() const {
++      return m_flags;
++    }
+     
+   private:
+ 
+@@ -203,6 +211,7 @@
+     DxvkExtensionList         m_extensionList;
+ 
+     DxvkDebugFlags            m_debugFlags = 0u;
++    DxvkInstanceFlags         m_flags = 0u;
+ 
+     VkDebugUtilsMessengerEXT  m_messenger = VK_NULL_HANDLE;
+ 
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_memory.cpp b/src/dxvk/src/dxvk/dxvk_memory.cpp
+--- a/src/dxvk/src/dxvk/dxvk_memory.cpp	2026-12-22 05:10:25
++++ b/src/dxvk/src/dxvk/dxvk_memory.cpp	2026-12-23 06:57:44
+@@ -1327,6 +1327,8 @@
+     const VkBufferCreateInfo&         createInfo,
+     const DxvkAllocationInfo&         allocationInfo,
+     const DxvkBufferImportInfo&       importInfo) {
++    std::lock_guard lock(m_mutex);
++
+     Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);
+     allocation->m_flags.set(DxvkAllocationFlag::Imported);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+@@ -1346,6 +1348,8 @@
+     const VkImageCreateInfo&          createInfo,
+     const DxvkAllocationInfo&         allocationInfo,
+           VkImage                     imageHandle) {
++    std::lock_guard lock(m_mutex);
++
+     Rc<DxvkResourceAllocation> allocation = m_allocationPool.create(this, nullptr);
+     allocation->m_flags.set(DxvkAllocationFlag::Imported);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+@@ -1607,6 +1611,8 @@
+   DxvkResourceAllocation* DxvkMemoryAllocator::createAllocation(
+           DxvkSparsePageTable*  sparsePageTable,
+     const DxvkAllocationInfo&   allocationInfo) {
++    std::lock_guard lock(m_mutex);
++
+     auto allocation = m_allocationPool.create(this, nullptr);
+     allocation->m_resourceCookie = allocationInfo.resourceCookie;
+     allocation->m_sparsePageTable = sparsePageTable;
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_meta_copy.cpp b/src/dxvk/src/dxvk/dxvk_meta_copy.cpp
+--- a/src/dxvk/src/dxvk/dxvk_meta_copy.cpp	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_meta_copy.cpp	2026-12-23 06:57:44
+@@ -810,7 +810,7 @@
+           uint32_t bitShift = bitIndex;
+ 
+           if (isBgr && i < 3u)
+-            bitShift = (hasAlpha ? 10u : 11u) - bitShift;
++            bitShift = 16u - bitIndex - bitCount;
+ 
+           ir::SsaDef scale = builder.makeConstant(float((1u << bitCount) - 1u));
+           channel = builder.add(ir::Op::FMul(ir::ScalarType::eF32, channel, scale));
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_meta_resolve.cpp b/src/dxvk/src/dxvk/dxvk_meta_resolve.cpp
+--- a/src/dxvk/src/dxvk/dxvk_meta_resolve.cpp	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_meta_resolve.cpp	2026-12-23 06:57:44
+@@ -405,8 +405,6 @@
+       // a time by adjusting the write mask. Add the corresponding dynamic state.
+       state.dynamicStateCount = dynState.size();
+       state.dynamicStates = dynState.data();
+-    } else {
+-      state.colorFormats[0] = key.format;
+     }
+ 
+     pipeline.pipeline = m_device->createBuiltInGraphicsPipeline(pipeline.layout, state);
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/src/dxvk/dxvk_pipemanager.cpp
+--- a/src/dxvk/src/dxvk/dxvk_pipemanager.cpp	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_pipemanager.cpp	2026-12-23 06:57:44
+@@ -1,10 +1,184 @@
++#include <version.h>
++
++#include <array>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <memory>
+ #include <optional>
++#include <vector>
+ 
++#include "../util/util_env.h"
++#include "../util/sha1/sha1_util.h"
++
+ #include "dxvk_device.h"
+ #include "dxvk_pipemanager.h"
+ 
+ namespace dxvk {
+-  
++
++  DxvkPipelineCache::DxvkPipelineCache(DxvkDevice* device)
++  : m_vkd (device->vkd()),
++    m_path(env::getEnvVar("DXVK_PIPELINE_CACHE_FILE")) {
++    if (m_path.empty())
++      return;
++
++    // Windows uses D3D11 in any case, so its pipelines are read now, long
++    // before the first picture. The D3D9 device has a file of its own, else
++    // each would overwrite what the other has saved.
++    if (device->instance()->flags().test(DxvkInstanceFlag::ClientApiIsD3D9))
++      m_path += "9";
++    else
++      start();
++  }
++
++
++  DxvkPipelineCache::~DxvkPipelineCache() {
++    stop();
++    m_vkd->vkDestroyPipelineCache(m_vkd->device(), m_handle.load(), nullptr);
++  }
++
++
++  VkPipelineCache DxvkPipelineCache::handle() {
++    if (unlikely(!m_started.load()) && !m_path.empty())
++      start();
++
++    return m_handle.load();
++  }
++
++
++  void DxvkPipelineCache::notifyAdded() {
++    std::lock_guard lock(m_mutex);
++    m_added = true;
++    m_cond.notify_one();
++  }
++
++
++  void DxvkPipelineCache::testDelay() {
++    static const std::string setting = env::getEnvVar("DXVK_TEST_SLOW_PIPELINES");
++
++    if (likely(setting.empty()))
++      return;
++
++    static std::atomic<int> count = { 0 };
++    int number = 0, ms = 0;
++
++    if (std::sscanf(setting.c_str(), "%dx%d", &number, &ms) == 2 && count++ < number)
++      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
++  }
++
++
++  void DxvkPipelineCache::start() {
++    if (!m_started.exchange(true))
++      m_thread = dxvk::thread([this] { run(); });
++  }
++
++
++  void DxvkPipelineCache::stop() {
++    { std::lock_guard lock(m_mutex);
++      m_stop = true;
++      m_cond.notify_one();
++    }
++
++    if (m_thread.joinable())
++      m_thread.join();
++  }
++
++
++  void DxvkPipelineCache::run() {
++    env::setThreadName("dxvk-cache");
++    load();
++
++    std::unique_lock lock(m_mutex);
++
++    while (!m_stop) {
++      m_cond.wait(lock, [this] { return m_stop || m_added; });
++
++      // More of them follow in most cases
++      m_cond.wait_for(lock, std::chrono::seconds(2), [this] { return m_stop; });
++
++      if (std::exchange(m_added, false)) {
++        lock.unlock();
++        save();
++        lock.lock();
++      }
++    }
++  }
++
++
++  static Sha1Hash checksum(const char* data, size_t size) {
++    std::array<Sha1Data, 2> chunks = {{ { DXVK_VERSION, std::strlen(DXVK_VERSION) }, { data, size } }};
++    return Sha1Hash::compute(chunks.size(), chunks.data());
++  }
++
++
++  void DxvkPipelineCache::load() {
++    std::vector<char> data;
++    std::ifstream in(m_path, std::ios::binary);
++
++    if (in)
++      data.assign(std::istreambuf_iterator<char>(in), {});
++
++    // MoltenVK ends the whole process when a shader in the file is damaged,
++    // and it would do so at every start. A checksum follows the data. It also
++    // counts the version of DXVK, which may translate shaders in another way:
++    // then the old ones would only take up the place of the new ones.
++    size_t size = data.size() - std::min(data.size(), sizeof(Sha1Digest));
++
++    if (data.size() > MaxFileSize || std::memcmp(data.data() + size,
++        checksum(data.data(), size).digest(), data.size() - size))
++      size = 0;
++
++    data.resize(size);
++    testDelay();
++
++    VkPipelineCache cache = VK_NULL_HANDLE;
++    VkPipelineCacheCreateInfo info = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
++    info.initialDataSize = data.size();
++    info.pInitialData    = data.data();
++
++    if (m_vkd->vkCreatePipelineCache(m_vkd->device(), &info, nullptr, &cache)) {
++      info.initialDataSize = 0;
++      info.pInitialData    = nullptr;
++
++      if (m_vkd->vkCreatePipelineCache(m_vkd->device(), &info, nullptr, &cache))
++        return;
++    }
++
++    m_fileSize = info.initialDataSize;
++    m_handle.store(cache);
++  }
++
++
++  void DxvkPipelineCache::save() {
++    VkPipelineCache cache = m_handle.load();
++    size_t size = 0;
++
++    // The same size: all pipelines came out of the file. A file that is full
++    // stays as it is: what Windows needs at its start is in it. Metal has a
++    // cache of its own for the others.
++    if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), cache, &size, nullptr)
++     || size == m_fileSize || size + sizeof(Sha1Digest) > MaxFileSize)
++      return;
++
++    std::vector<char> data(size);
++
++    if (m_vkd->vkGetPipelineCacheData(m_vkd->device(), cache, &size, data.data()))
++      return;
++
++    // A crash leaves the old file or the new one, never a half
++    std::string tmp = m_path + ".tmp";
++    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++    Sha1Hash hash = checksum(data.data(), size);
++    out.write(data.data(), std::streamsize(size));
++    out.write(reinterpret_cast<const char*>(hash.digest()), std::streamsize(hash.digestLength()));
++    out.close();
++
++    if (out && !std::rename(tmp.c_str(), m_path.c_str()))
++      m_fileSize = size;
++  }
++
++
+   DxvkPipelineWorkers::DxvkPipelineWorkers(
+           DxvkDevice*                     device)
+   : m_device(device) {
+@@ -45,7 +219,64 @@
+   }
+ 
+ 
++  void DxvkPipelineWorkers::compileGraphicsPipelineNow(
++          DxvkGraphicsPipeline*           pipeline,
++    const DxvkGraphicsPipelineStateInfo&  state) {
++    struct Job {
++      dxvk::mutex               mutex;
++      dxvk::condition_variable  cond;
++      bool                      done = false;
++      bool                      late = false;
++    };
++
++    auto job = std::make_shared<Job>();
++    auto start = dxvk::high_resolution_clock::now();
++
++    pipeline->acquirePipeline();
++
++    // Not one of the workers: they may have a long queue, and they run with
++    // the lowest priority, behind the guest CPUs. Metal's compiler works with
++    // the priority of the thread that asks.
++    dxvk::thread thread([this, job, start, pipeline, state] {
++      env::setThreadName("dxvk-pipeline");
++      env::setThreadInteractive();
++
++      pipeline->compilePipeline(state);
++      pipeline->releasePipeline();
++
++      std::lock_guard lock(job->mutex);
++      job->done = true;
++      job->cond.notify_one();
++
++      if (job->late) {
++        m_lateCount -= 1;
++        Logger::warn(str::format("AERO-PIPELINE-LATE ready after ",
++          std::chrono::duration_cast<std::chrono::milliseconds>(
++            dxvk::high_resolution_clock::now() - start).count(), " ms"));
++      }
++    });
++
++    std::unique_lock lock(job->mutex);
++
++    if (job->cond.wait_for(lock, m_lateCount.load() ? WaitMaxBehindLate : WaitMax, [&job] { return job->done; })) {
++      lock.unlock();
++      thread.join();
++      return;
++    }
++
++    job->late = true;
++    m_lateCount += 1;
++    m_lateThreads.push_back(std::move(thread));
++    Logger::warn("AERO-PIPELINE-LATE: going on without its draws until it is ready");
++  }
++
++
+   void DxvkPipelineWorkers::stopWorkers() {
++    for (auto& thread : m_lateThreads)
++      thread.join();
++
++    m_lateThreads.clear();
++
+     { std::unique_lock lock(m_lock);
+ 
+       if (!m_workersRunning)
+@@ -176,7 +407,8 @@
+   DxvkPipelineManager::DxvkPipelineManager(
+           DxvkDevice*         device)
+   : m_device    (device),
+-    m_workers   (device) {
++    m_workers   (device),
++    m_pipelineCache(device) {
+     Logger::info(str::format("Graphics pipeline libraries ",
+       (m_device->canUseGraphicsPipelineLibrary() ? "supported" : "not supported")));
+ 
+@@ -340,6 +572,7 @@
+ 
+   void DxvkPipelineManager::stopWorkerThreads() {
+     m_workers.stopWorkers();
++    m_pipelineCache.stop();
+   }
+ 
+ 
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_pipemanager.h b/src/dxvk/src/dxvk/dxvk_pipemanager.h
+--- a/src/dxvk/src/dxvk/dxvk_pipemanager.h	2026-12-22 05:09:53
++++ b/src/dxvk/src/dxvk/dxvk_pipemanager.h	2026-12-23 06:57:44
+@@ -48,6 +48,71 @@
+   };
+ 
+   /**
++   * \brief Pipelines of earlier starts, in DXVK_PIPELINE_CACHE_FILE
++   *
++   * MoltenVK compiles every shader in the file while it reads it. That can
++   * take long, so a thread of its own reads and writes the file, and nobody
++   * waits for it: until it is read, pipelines are compiled without it.
++   */
++  class DxvkPipelineCache {
++    /* Reading takes about a second for each MiB. */
++    constexpr static size_t MaxFileSize = 2u << 20;
++  public:
++
++    DxvkPipelineCache(DxvkDevice* device);
++
++    ~DxvkPipelineCache();
++
++    /**
++     * \brief Cache to create pipelines with, or null
++     */
++    VkPipelineCache handle();
++
++    /**
++     * \brief Has the file written soon
++     */
++    void notifyAdded();
++
++    /**
++     * \brief Writes what is new and ends the thread
++     */
++    void stop();
++
++    /**
++     * \brief Makes the first pipelines slow, for tests
++     *
++     * Metal's compiler has kept a pipeline waiting for more than a minute.
++     * DXVK_TEST_SLOW_PIPELINES=36x1000 lets 36 of them take 1 s longer.
++     */
++    static void testDelay();
++
++  private:
++
++    Rc<vk::DeviceFn>              m_vkd;
++    std::string                   m_path;
++    size_t                        m_fileSize  = 0u;
++
++    std::atomic<VkPipelineCache>  m_handle    = { VK_NULL_HANDLE };
++    std::atomic<bool>             m_started   = { false };
++
++    dxvk::mutex                   m_mutex;
++    dxvk::condition_variable      m_cond;
++    bool                          m_added     = false;
++    bool                          m_stop      = false;
++    dxvk::thread                  m_thread;
++
++    void start();
++
++    void run();
++
++    void load();
++
++    void save();
++
++  };
++
++
++  /**
+    * \brief Pipeline manager worker threads
+    *
+    * Spawns worker threads to compile shader pipeline
+@@ -100,6 +165,17 @@
+             DxvkPipelinePriority            priority);
+ 
+     /**
++     * \brief Compiles an optimized graphics pipeline for a draw that waits
++     *
++     * Returns when it is there, or when it takes longer than \c WaitMax.
++     * \param [in] pipeline Graphics pipeline
++     * \param [in] state Pipeline state
++     */
++    void compileGraphicsPipelineNow(
++            DxvkGraphicsPipeline*           pipeline,
++      const DxvkGraphicsPipelineStateInfo&  state);
++
++    /**
+      * \brief Stops all worker threads
+      *
+      * Stops threads and waits for their current work
+@@ -109,6 +185,17 @@
+ 
+   private:
+ 
++    /* A draw waits for its pipeline: Windows does not draw a part of the
++     * desktop again that has not changed, so a draw that is left out leaves a
++     * hole. But Metal's compiler has kept one waiting for more than a minute,
++     * and the whole VM can stand still behind the thread that draws. Windows
++     * resets a graphics card that does not answer for 2 s, and the longest
++     * normal compile took 0.22 s. */
++    constexpr static auto WaitMax = std::chrono::milliseconds(1500);
++
++    /* While one is later than that, the next ones must not cost 1.5 s each. */
++    constexpr static auto WaitMaxBehindLate = std::chrono::milliseconds(150);
++
+     struct PipelineEntry {
+       PipelineEntry()
+       : pipelineLibrary(nullptr), graphicsPipeline(nullptr) { }
+@@ -141,6 +228,9 @@
+     bool                              m_workersRunning = false;
+     std::vector<dxvk::thread>         m_workers;
+ 
++    std::atomic<uint32_t>             m_lateCount      = { 0u };
++    std::vector<dxvk::thread>         m_lateThreads;
++
+     void notifyWorkers(DxvkPipelinePriority priority);
+ 
+     void startWorkers();
+@@ -277,6 +367,13 @@
+     }
+ 
+     /**
++     * \brief Pipelines of earlier starts
++     */
++    DxvkPipelineCache& pipelineCache() {
++      return m_pipelineCache;
++    }
++
++    /**
+      * \brief Queries descriptor layout for spec data UBO
+      * \returns Descriptor set layout with an inline UBO
+      */
+@@ -293,6 +390,7 @@
+     
+     DxvkDevice*               m_device;
+     DxvkPipelineWorkers       m_workers;
++    DxvkPipelineCache         m_pipelineCache;
+     DxvkPipelineStats         m_stats;
+ 
+     VkDescriptorSetLayout     m_specLayout = VK_NULL_HANDLE;
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/dxvk/dxvk_queue.cpp b/src/dxvk/src/dxvk/dxvk_queue.cpp
+--- a/src/dxvk/src/dxvk/dxvk_queue.cpp	2026-12-22 05:10:25
++++ b/src/dxvk/src/dxvk/dxvk_queue.cpp	2026-12-23 06:57:44
+@@ -130,6 +130,7 @@
+ 
+   void DxvkSubmissionQueue::submitCmdLists() {
+     env::setThreadName("dxvk-submit");
++    env::setThreadInteractive();
+ 
+     uint64_t trackedSubmitId = 0u;
+     uint64_t trackedPresentId = 0u;
+@@ -227,6 +228,7 @@
+   
+   void DxvkSubmissionQueue::finishCmdLists() {
+     env::setThreadName("dxvk-queue");
++    env::setThreadInteractive();
+ 
+     auto vk = m_device->vkd();
+ 
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/util/util_env.cpp b/src/dxvk/src/util/util_env.cpp
+--- a/src/dxvk/src/util/util_env.cpp	2026-12-22 05:10:25
++++ b/src/dxvk/src/util/util_env.cpp	2026-12-23 06:57:44
+@@ -173,6 +173,13 @@
+   }
+ 
+ 
++  void setThreadInteractive() {
++#ifdef __APPLE__
++    ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++#endif
++  }
++
++
+   bool createDirectory(const std::string& path) {
+ #ifdef _WIN32
+     std::array<WCHAR, MAX_PATH + 1> widePath;
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/src/util/util_env.h b/src/dxvk/src/util/util_env.h
+--- a/src/dxvk/src/util/util_env.h	2026-12-22 05:09:51
++++ b/src/dxvk/src/util/util_env.h	2026-12-23 06:57:44
+@@ -74,6 +74,14 @@
+   void setThreadName(const std::string& name);
+ 
+   /**
++   * \brief Gives the calling thread the priority of what the user looks at
++   *
++   * macOS puts other threads on the slow cores when much is running, and the
++   * threads of the guest CPUs would come before the one that draws.
++   */
++  void setThreadInteractive();
++
++  /**
+    * \brief Creates a directory
+    * 
+    * \param [in] path Path to directory
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_signature.h b/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_signature.h
+--- a/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_signature.h	2026-12-22 05:10:15
++++ b/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_signature.h	2026-12-23 06:57:44
+@@ -135,6 +135,7 @@
+       case ir::ScalarType::eMinI16: return ir::ScalarType::eI32;
+       case ir::ScalarType::eMinU16: return ir::ScalarType::eU32;
+       case ir::ScalarType::eMinF16: return ir::ScalarType::eF32;
++      case ir::ScalarType::eMinF10: return ir::ScalarType::eF32;
+       default: return m_scalarType;
+     }
+   }
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_types.h b/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_types.h
+--- a/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_types.h	2026-12-22 05:10:15
++++ b/src/dxvk/subprojects/dxbc-spirv/dxbc/dxbc_types.h	2026-12-23 06:57:44
+@@ -405,8 +405,8 @@
+ enum class SyncFlag : uint32_t {
+   eWorkgroupThreads       = (1u << 0),
+   eWorkgroupMemory        = (1u << 1),
+-  eUavMemoryGlobal        = (1u << 2),
+-  eUavMemoryLocal         = (1u << 3),
++  eUavMemoryLocal         = (1u << 2),
++  eUavMemoryGlobal        = (1u << 3),
+ 
+   eFlagEnum = 0u
+ };
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/subprojects/dxbc-spirv/ir/ir_utils.cpp b/src/dxvk/subprojects/dxbc-spirv/ir/ir_utils.cpp
+--- a/src/dxvk/subprojects/dxbc-spirv/ir/ir_utils.cpp	2026-12-22 05:10:15
++++ b/src/dxvk/subprojects/dxbc-spirv/ir/ir_utils.cpp	2026-12-23 06:57:44
+@@ -30,8 +30,10 @@
+   /* Resolve trivial phi right away */
+   if (newPhi.getOperandCount() > 2u)
+     builder.rewriteOp(phi, std::move(newPhi));
+-  else
++  else if (phi != SsaDef(newPhi.getOperand(1u)))
+     builder.rewriteDef(phi, SsaDef(newPhi.getOperand(1u)));
++  else
++    builder.rewriteDef(phi, builder.makeUndef(oldPhi.getType()));
+ }
+ 
+ 
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/subprojects/dxbc-spirv/ir/passes/ir_pass_arithmetic.cpp b/src/dxvk/subprojects/dxbc-spirv/ir/passes/ir_pass_arithmetic.cpp
+--- a/src/dxvk/subprojects/dxbc-spirv/ir/passes/ir_pass_arithmetic.cpp	2026-12-22 05:10:15
++++ b/src/dxvk/subprojects/dxbc-spirv/ir/passes/ir_pass_arithmetic.cpp	2026-12-23 06:57:44
+@@ -3228,7 +3228,7 @@
+       dxbc_spv_assert(a.getType().isScalarType());
+       int64_t bitCount = 8u * a.getType().getBaseType(0u).byteSize();
+ 
+-      if (getConstantAsSint(b, 0u) >= bitCount) {
++      if (b.isConstant() && getConstantAsSint(b, 0u) >= bitCount) {
+         m_builder.rewriteDef(op->getDef(), m_builder.makeConstant(op->getOpCode() == OpCode::eINe));
+         return std::make_pair(true, op);
+       }
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_converter.cpp b/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_converter.cpp
+--- a/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_converter.cpp	2026-12-22 05:10:15
++++ b/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_converter.cpp	2026-12-23 06:57:44
+@@ -1371,7 +1371,8 @@
+       break;
+ 
+     case RegisterType::ePredicate:
+-      logOpError(op, "Predicate cannot be loaded as a regular source register.");
++      dxbc_spv_assert(type == ir::ScalarType::eBool);
++      loadDef = m_regFile.emitPredicateLoad(builder, swizzle, mask);
+       break;
+ 
+     case RegisterType::eConst:
+@@ -1785,11 +1786,6 @@
+ 
+   if (op.getOpCode() == OpCode::eIf) {
+     cond = loadSrc(builder, op, op.getSrc(0u), ComponentBit::eX, op.getSrc(0u).getSwizzle(getShaderInfo()), ir::ScalarType::eBool);
+-    if (op.getSrc(0u).getModifier() == OperandModifier::eNot) {
+-      cond = builder.add(ir::Op::BNot(ir::ScalarType::eBool, cond));
+-    } else if (op.getSrc(0u).getModifier() != OperandModifier::eNone) {
+-      return logOpError(op, "Unknown if condition modifier: ", uint32_t(op.getSrc(0u).getModifier()));
+-    }
+   } else if (op.getOpCode() == OpCode::eIfC) {
+     ir::SsaDef src0 = loadSrcModified(builder, op, op.getSrc(0u), ComponentBit::eX, ir::ScalarType::eF32);
+     ir::SsaDef src1 = loadSrcModified(builder, op, op.getSrc(1u), ComponentBit::eX, ir::ScalarType::eF32);
+@@ -1841,30 +1837,36 @@
+     /* Break unconditionally */
+     builder.add(ir::Op::ScopedLoopBreak(construct->def));
+     return true;
+-  } else if (op.getOpCode() == OpCode::eBreakP) {
++  }
++
++  ir::SsaDef cond;
++  if (op.getOpCode() == OpCode::eBreakP) {
+     /* Break if the predicate is true */
++    dxbc_spv_assert(op.getSrcCount() == 1u);
++    dxbc_spv_assert(!op.hasDst());
++    dxbc_spv_assert(op.getSrc(0u).getRegisterType() == RegisterType::ePredicate);
++    /* It's a separate instruction, not predicated break. */
++    dxbc_spv_assert(!op.isPredicated());
++    dxbc_spv_assert(!op.getSrc(0u).isPredicated());
++
+     /* It **must** have a replicate swizzle, so just load X. */
+-    auto cond = m_regFile.emitPredicateLoad(builder, op.getDst().getPredicateSwizzle(), ComponentBit::eX);
+-    auto breakIf = builder.add(ir::Op::ScopedIf(ir::SsaDef(), cond));
+-    builder.add(ir::Op::ScopedLoopBreak(construct->def));
+-    auto breakEndIf = builder.add(ir::Op::ScopedEndIf(breakIf));
+-    builder.rewriteOp(breakIf, ir::Op(builder.getOp(breakIf)).setOperand(0u, breakEndIf));
+-    return true;
++    cond = loadSrcModified(builder, op, op.getSrc(0u), ComponentBit::eX, ir::ScalarType::eBool);
+   } else if (op.getOpCode() == OpCode::eBreakC) {
+     /* Break based on the comparison */
+     auto src0 = loadSrcModified(builder, op, op.getSrc(0u), ComponentBit::eX, ir::ScalarType::eF32);
+     auto src1 = loadSrcModified(builder, op, op.getSrc(1u), ComponentBit::eX, ir::ScalarType::eF32);
+-    auto cond = emitComparison(builder, src0, src1, op.getComparisonMode());
+-    auto breakIf = builder.add(ir::Op::ScopedIf(ir::SsaDef(), cond));
+-    builder.add(ir::Op::ScopedLoopBreak(construct->def));
+-    auto breakEndIf = builder.add(ir::Op::ScopedEndIf(breakIf));
+-    builder.rewriteOp(breakIf, ir::Op(builder.getOp(breakIf)).setOperand(0u, breakEndIf));
+-    return true;
++    cond = emitComparison(builder, src0, src1, op.getComparisonMode());
+   } else {
+     dxbc_spv_unreachable();
+     Logger::err("handleBreak can't handle opcode '", op.getOpCode(), "'");
+     return false;
+   }
++
++  auto breakIf = builder.add(ir::Op::ScopedIf(ir::SsaDef(), cond));
++  builder.add(ir::Op::ScopedLoopBreak(construct->def));
++  auto breakEndIf = builder.add(ir::Op::ScopedEndIf(breakIf));
++  builder.rewriteOp(breakIf, ir::Op(builder.getOp(breakIf)).setOperand(0u, breakEndIf));
++  return true;
+ }
+ 
+ 
+@@ -2050,13 +2052,13 @@
+   bool isUnknown = type.isUnknownType();
+   bool partialPrecision = instruction.hasDst() && instruction.getDst().isPartialPrecision();
+ 
+-  if (!type.isFloatType()) {
++  auto mod = operand.getModifier();
++
++  if (!type.isFloatType() && mod != OperandModifier::eNot) {
+     type = ir::BasicType(partialPrecision ? ir::ScalarType::eMinF16 : ir::ScalarType::eF32, type.getVectorSize());
+     modifiedDef = builder.add(ir::Op::ConsumeAs(type, modifiedDef));
+   }
+ 
+-  auto mod = operand.getModifier();
+-
+   switch (mod) {
+     case OperandModifier::eAbs: /* abs(r) */
+     case OperandModifier::eAbsNeg: /* -abs(r) */
+@@ -2130,6 +2132,11 @@
+     case OperandModifier::eNeg: /* -r */
+       modifiedDef = builder.add(ir::Op::FNeg(type, modifiedDef));
+     break;
++
++    case OperandModifier::eNot:
++      dxbc_spv_assert(type.isBoolType());
++      modifiedDef = builder.add(ir::Op::BNot(type, modifiedDef));
++      break;
+ 
+     case OperandModifier::eNone:
+       break;
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_io_map.cpp b/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_io_map.cpp
+--- a/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_io_map.cpp	2026-12-22 05:10:15
++++ b/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_io_map.cpp	2026-12-23 06:57:44
+@@ -1013,8 +1013,8 @@
+ 
+       for (uint32_t j = 0u; j < 4u; j++) {
+         if ((baseType.isScalar() && j == 0) || j < baseType.getVectorSize()) {
+-          auto value = builder.add(ir::Op::CompositeExtract(ir::ScalarType::eF32, input, builder.makeConstant(i)));
+-          components[j] = emitTexCoordPointSpriteAdjustment(builder, *ioVar, value, i);
++          auto value = builder.add(ir::Op::CompositeExtract(ir::ScalarType::eF32, input, builder.makeConstant(j)));
++          components[j] = emitTexCoordPointSpriteAdjustment(builder, *ioVar, value, j);
+         } else {
+           components[j] = builder.makeConstant(0.0f);
+         }
+diff -ruN -x .DS_Store -x .build -x *.orig a/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_parser.cpp b/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_parser.cpp
+--- a/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_parser.cpp	2026-12-22 05:10:15
++++ b/src/dxvk/subprojects/dxbc-spirv/sm3/sm3_parser.cpp	2026-12-23 06:57:44
+@@ -421,7 +421,7 @@
+   }} },
+   /* BreakP */
+   { {{
+-    { OperandKind::eDstReg, ir::ScalarType::eBool },
++    { OperandKind::eSrcReg, ir::ScalarType::eBool },
+   }} },
+   /* Phase */
+   { },

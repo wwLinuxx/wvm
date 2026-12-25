@@ -1,0 +1,818 @@
+diff -ruN a/engine/Monitor/monitor.c b/engine/Monitor/monitor.c
+--- a/engine/Monitor/monitor.c
++++ b/engine/Monitor/monitor.c
+@@ -607,7 +607,7 @@
+ // ---- Views: an x86 address space seen from one privilege level ----
+ typedef struct {
+     u64 cr3; // masked: table address
+-    u32 cpl, valid; // cpl: 4 added in compatibility mode, whose code at any rip decodes differently
++    u32 cpl, valid; // cpl: 4 added in compatibility mode, whose code at any rip decodes differently. valid: 0 free, 1 in use, VIEW_RETIRING
+     u32 sees_shared, pad_shared; // sees_shared: its lookup table may hold blocks of a shared domain
+     u64 root0, root1; // VA of shadow roots
+     u64 ttbr0, ttbr1;
+@@ -619,6 +619,8 @@
+ static u64 leg32_zero_root1[512] __attribute__((aligned(4096))); // shared read-only empty TTBR1 root for legacy32 views
+ static View views[MAX_VIEWS] __attribute__((aligned(64)));
+ static u32 view_count __attribute__((aligned(64)));
++#define VIEW_RETIRING 2 // nobody can enter it any more, and view_retire is taking its shadow apart
++#define VIEWS_IN_RESERVE 8 // free slots to keep, so that a new address space need not wait for an old one to be taken apart
+ static u8 view_pin_cnt[MAX_VIEWS] __attribute__((aligned(64)));
+ // Each view has a return stack per vCPU: two vCPUs can run one address space at once.
+ static inline u64 view_rs_top(u32 idx) { return PRIV_VA + engine_off_rstacks(cpu_index()) + (u64)(idx + 1) * RSTACK_SLOT - 16; }
+@@ -1844,7 +1846,13 @@
+     sent[1] = 0;
+ }
+ 
++// Enough of each view's address space to pass over it without touching its View: a scan of them all reads 2 KB. 0 for a view that can't be entered.
++static u64 view_tag[MAX_VIEWS] __attribute__((aligned(64)));
++static inline u64 view_tag_of(u64 cr3_key, u32 cpl) { return cr3_key ^ (u64)(cpl + 1) << 52; }
++
++static u32 view_build_count;
+ static void view_build(u32 idx, u64 key, u32 cpl) {
++    view_build_count++;
+     View *v = &views[idx];
+     __atomic_store_n(&fex_view_gen[idx], __atomic_add_fetch(&fex_gen_seq, 1, __ATOMIC_ACQ_REL), __ATOMIC_RELEASE);
+     pic_bump_view_epoch_el1(idx);
+@@ -1868,6 +1876,7 @@
+     // and retry: it is a fatal instruction abort at EL1.
+     __asm__ volatile("dsb ishst");
+     v->valid = 1;
++    view_tag[idx] = view_tag_of(key, cpl);
+ }
+ 
+ 
+@@ -1883,17 +1892,21 @@
+ static void view_drop(u32 best);
+ static bool keepers_release_stale(void);
+ 
+-static u32 view_evict(void) {
++static u32 view_oldest(void) {
+     u32 best = MAX_VIEWS;
+     for (u32 i = 0; i < view_count; i++)
+-        if (views[i].valid && !views[i].keeper && i != c->view && !view_pinned(i) && (best == MAX_VIEWS || views[i].last_used < views[best].last_used))
++        if (views[i].valid == 1 && !views[i].keeper && i != c->view && !view_pinned(i) && (best == MAX_VIEWS || views[i].last_used < views[best].last_used))
+             best = i;
+-    if (best == MAX_VIEWS)
+-        return best;
+-    view_drop(best);
+     return best;
+ }
+ 
++static u32 view_evict(void) {
++    u32 best = view_oldest();
++    if (best != MAX_VIEWS)
++        view_drop(best);
++    return best;
++}
++
+ static void view_drop(u32 best) {
+     View *v = &views[best];
+     c->stat_view_evictions++;
+@@ -1912,6 +1925,7 @@
+         if (__atomic_load_n(&views[i].ring_peer, __ATOMIC_RELAXED) == best + 1u)
+             __atomic_store_n(&views[i].ring_peer, 0, __ATOMIC_RELEASE);
+     v->valid = 0;
++    view_tag[best] = 0;
+     reset_all_return_stacks();
+ }
+ 
+@@ -1956,17 +1970,27 @@
+     }
+ }
+ 
+-static View *view_find_locked(u64 cr3_key, u32 cpl) {
+-    static u16 hints[1024]; // the last view found under this hash, so that a guest crossing tables at every syscall doesn't scan them all under the lock
++// The view for this address space, if there is one. Views come and go only under mon_lock, so mon_read_lock is enough to look.
++static View *view_lookup_space(u64 cr3_key, u32 cpl) {
++    LOCK_OR_READ_REQUIRED();
++    static u16 hints[1024]; // the last view found under this hash, so that a guest crossing tables at every syscall doesn't scan them all
+     u16 *hint = &hints[(cr3_key >> 12 ^ cr3_key >> 22 ^ ((cr3_key >> 5) & 0x7f) ^ cpl * 37) & 1023];
+-    View *hinted = &views[*hint];
+-    if (hinted->cr3 == cr3_key && hinted->cpl == cpl && hinted->valid)
++    View *hinted = &views[__atomic_load_n(hint, __ATOMIC_RELAXED)];
++    if (hinted->cr3 == cr3_key && hinted->cpl == cpl && hinted->valid == 1)
+         return hinted;
++    u64 tag = view_tag_of(cr3_key, cpl);
+     for (u32 i = 0; i < view_count; i++)
+-        if (views[i].cr3 == cr3_key && views[i].cpl == cpl && views[i].valid) {
+-            *hint = (u16)i;
++        if (view_tag[i] == tag && views[i].cr3 == cr3_key && views[i].cpl == cpl && views[i].valid == 1) {
++            __atomic_store_n(hint, (u16)i, __ATOMIC_RELAXED);
+             return &views[i];
+         }
++    return 0;
++}
++
++static View *view_find_locked(u64 cr3_key, u32 cpl) {
++    View *found = view_lookup_space(cr3_key, cpl);
++    if (found)
++        return found;
+     pool_reclaim();
+     u32 idx = MAX_VIEWS;
+     for (u32 i = 0; i < view_count; i++)
+@@ -1988,6 +2012,123 @@
+ }
+ 
+ // A pinned view can't go away, so a CPL change in the same address space touches nothing shared: syscalls and iret stay off the lock.
++static inline void mirror_unlink_locked(u32 fr, u32 idx);
++static void l0_deferred_cleanup(u32 idx, bool has_rw);
++
++// Detaches up to RETIRE_BATCH leaf tables from one level-1 table of a retiring view, from slot j on, and gives them back. Returns the slot to go on from.
++// Under mon_read_lock, with the locks a guest's store to a level-1 table takes.
++#define RETIRE_BATCH 8
++static u32 view_strip_l1(u32 vi, u64 *l1, u32 j) {
++    u32 gone[RETIRE_BATCH], n = 0;
++    u64 va_base = desc[pool_index(l1)].va_base;
++    for (; j < 512 && n < RETIRE_BATCH; j++) {
++        u64 e = __atomic_load_n(&l1[j], __ATOMIC_ACQUIRE);
++        if (!is_table_desc(e))
++            continue; // empty, or a 2 MiB block, which view_drop takes out
++        u32 idx = pool_index((void *)IPA_TO_VA(e & PTE_ADDR));
++        ShadowDesc *d = &desc[idx];
++        u64 gt = __atomic_load_n(&d->guest_table, __ATOMIC_ACQUIRE);
++        bool mirrors = gt != ~0ULL && gt < c->ram_size;
++        if (mirrors)
++            mirror_lock_acquire(mirror_lock_bucket((u32)(gt >> 12)));
++        pt_lock_acquire_one(pt_lock_bucket(vi, (va_base >> 21) + j));
++        if (__atomic_load_n(&l1[j], __ATOMIC_ACQUIRE) == e && d->guest_table == gt) { // or a guest's store got here first
++            __atomic_store_n(&l1[j], 0ULL, __ATOMIC_RELEASE);
++            if (mirrors)
++                mirror_unlink_locked((u32)(gt >> 12), idx);
++            d->parent = 0;
++            d->guest_table = ~0ULL;
++            gone[n++] = idx;
++        }
++        pt_locks_release_all();
++        mirror_lock_release();
++    }
++    if (n)
++        __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(vi) << 48));
++    while (n)
++        l0_deferred_cleanup(gone[--n], true);
++    return j;
++}
++
++// Takes apart the shadow of an address space that went out of use longest ago, which is mostly a program that has ended. That is thousands of entries, and doing it
++// all under mon_lock, as view_evict must, stops every other vCPU for the better part of a millisecond each time a program starts. Here only the few tables above the
++// leaves are left for mon_lock. Code marks need no invalidation, as in view_drop.
++static void view_retire(void) {
++    if (!smp || c->global_mon_lock || me->lock_depth || me->read_depth || view_count < MAX_VIEWS)
++        return;
++    mon_lock();
++    me->lock_site = 1;
++    u32 spare = 0;
++    for (u32 i = 0; i < view_count; i++)
++        spare += views[i].valid != 1;
++    u32 vi = spare < VIEWS_IN_RESERVE ? view_oldest() : MAX_VIEWS;
++    if (vi == MAX_VIEWS) {
++        mon_unlock();
++        return;
++    }
++    View *v = &views[vi];
++    v->valid = VIEW_RETIRING;
++    view_tag[vi] = 0;
++    __atomic_store_n(&v->ring_peer, 0, __ATOMIC_RELEASE);
++    for (u32 i = 0; i < view_count; i++)
++        if (__atomic_load_n(&views[i].ring_peer, __ATOMIC_RELAXED) == vi + 1u)
++            __atomic_store_n(&views[i].ring_peer, 0, __ATOMIC_RELEASE);
++    bool leg32 = (v->cpl & 8u) != 0;
++    mon_unlock();
++    for (u32 i3 = 0; i3 < 1024 && !leg32; i3++) {
++        u64 *root = (u64 *)(i3 < 512 ? v->root0 : v->root1);
++        u32 slot = i3 & 511u;
++        if (i3 < 512 && (slot == ((PRIV_VA >> 39) & 0x1ff) || slot == ((RAM_ALIAS_VA >> 39) & 0x1ff)))
++            continue; // as in zap_table
++        if (!__atomic_load_n(&root[slot], __ATOMIC_ACQUIRE))
++            continue;
++        for (u32 i2 = 0, i1 = 0; i2 < 512;) {
++            // Anew for each batch, and then from the root again: a vCPU that needs mon_lock waits for the readers, and everybody else for it.
++            mon_read_lock();
++            u64 e3 = __atomic_load_n(&root[slot], __ATOMIC_ACQUIRE);
++            if (!is_table_desc(e3)) {
++                mon_read_unlock();
++                break;
++            }
++            u64 *l2 = (u64 *)IPA_TO_VA(e3 & PTE_ADDR), e2 = 0;
++            while (i2 < 512 && !is_table_desc(e2 = __atomic_load_n(&l2[i2], __ATOMIC_ACQUIRE))) {
++                i2++;
++                i1 = 0;
++            }
++            if (i2 < 512) {
++                i1 = view_strip_l1(vi, (u64 *)IPA_TO_VA(e2 & PTE_ADDR), i1);
++                if (i1 == 512) {
++                    i1 = 0;
++                    i2++;
++                }
++            }
++            mon_read_unlock();
++        }
++    }
++    mon_lock();
++    me->lock_site = 1;
++    view_drop(vi);
++    mon_unlock();
++}
++
++static void view_unpin(u32 idx) {
++    static u64 unpin_stamp;
++    __atomic_store_n(&views[idx].last_used, __atomic_add_fetch(&unpin_stamp, 1, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
++    __atomic_fetch_sub(&view_pin_cnt[idx], 1, __ATOMIC_RELEASE);
++}
++
++// This vCPU goes into view v at the CPL that pin is for, and out of that CPL's old address space. The other CPL's pin moves when that CPL next comes through.
++static void view_repin(bool kernel, u32 *pin, View *v) {
++    LOCK_OR_READ_REQUIRED();
++    u32 *leaving = kernel ? &me->pin[2] : pin;
++    __atomic_fetch_add(&view_pin_cnt[v - views], 1, __ATOMIC_ACQ_REL);
++    if (*leaving)
++        view_unpin(*leaving - 1);
++    if (kernel)
++        me->pin[2] = *pin;
++    *pin = (u32)(v - views) + 1;
++}
++
+ static View *view_find(u64 cr3_key, u32 cpl) {
+     u32 *pin = &me->pin[(cpl & 3) == 3]; // cpl here has 4 added in compatibility mode
+     if (*pin) {
+@@ -2007,17 +2148,13 @@
+     }
+     mon_lock();
+     me->lock_site = 1;
+-    u32 *leaving = kernel ? &me->pin[2] : pin; // out of this CPL's old address space. The other CPL's pin moves when that CPL next comes through
+-    if (*leaving) {
+-        static u64 unpin_stamp;
+-        views[*leaving - 1].last_used = ++unpin_stamp;
+-        view_pin_cnt[*leaving - 1]--;
++    u32 *leaving = kernel ? &me->pin[2] : pin;
++    if (*leaving) { // before looking for room, as it may be this one's that goes
++        view_unpin(*leaving - 1);
++        *leaving = 0;
+     }
+-    if (kernel)
+-        me->pin[2] = *pin;
+     View *v = view_find_locked(cr3_key, cpl);
+-    *pin = (u32)(v - views) + 1;
+-    view_pin_cnt[v - views]++;
++    view_repin(kernel, pin, v);
+     mon_unlock();
+     return v;
+ }
+@@ -2259,14 +2396,34 @@
+             return;
+         }
+     }
++    // Nearly always the address space has a view, and most process switches on every vCPU come here, so mon_read_lock has to do. The pins it changes are only compared
++    // with zero, under mon_lock, or to guess whether a table is still of use.
++    if (smp && !asid8 && !c->global_mon_lock && !me->lock_depth && !me->read_depth) {
++        mon_read_lock();
++        View *known = view_lookup_space(key, mode);
++        if (known) {
++            view_repin((mode & 3) != 3, pin, known);
++            view_activate_core(known);
++            __asm__ volatile("isb" : : : "memory"); // as below: nobody can take mon_lock and with it the old view until the read lock goes
++        }
++        mon_read_unlock();
++        if (known) {
++            fex_l1_sync_view((u32)(known - views), mode);
++            return;
++        }
++    }
+     mon_lock();
++    u32 built = view_build_count;
+     View *v = view_find(key, mode);
+     u32 vi = (u32)(v - views);
+     view_activate_core(v);
+     // Do not publish retirement eligibility before the MMU uses the new root.
+     __asm__ volatile("isb" : : : "memory");
++    built = view_build_count - built;
+     mon_unlock();
+     fex_l1_sync_view(vi, mode);
++    if (built)
++        view_retire();
+ }
+ 
+ static void reset_my_return_stacks(void) {
+@@ -2698,6 +2855,27 @@
+ #define SHARED_SEEN (SHARED_USER_DIRS + 256)
+ static u32 shared_seen_next, shared_seen_used;
+ 
++// shared_row's answer when it needs no change to the rows, for a caller holding only mon_read_lock. False: ask shared_row under mon_lock.
++static bool shared_row_peek(const Walk *w, const View *v, u64 rip, int *row) {
++    LOCK_OR_READ_REQUIRED();
++    bool compat = c->compat && engine_shared_compat_address(rip);
++    u64 directory = compat ? engine_shared_compat_domain(rip, w->read[1] & X_ADDR) : w->read[2] & X_ADDR;
++    if (compat && c->cpl == 0)
++        directory |= SHARED_COMPAT_KERNEL;
++    for (u32 i = 0; i < shared_seen_used; i++) {
++        if (shared_seen[i].directory != directory)
++            continue;
++        for (u32 d = 0; d < c0->shared_dir_count; d++)
++            if (c0->shared_dirs[d] == directory) {
++                *row = (int)i;
++                return true;
++            }
++        *row = -1;
++        return shared_seen[i].first_cr3 == v->cr3 || c0->shared_dir_count == SHARED_USER_DIRS;
++    }
++    return false;
++}
++
+ // Whether the rip's directory is shared, deciding it now if a second address space has just reached it. Returns its row, or -1.
+ static int shared_row(const Walk *w, const View *v, u64 rip) {
+     bool compat = c->compat && engine_shared_compat_address(rip);
+@@ -2718,7 +2896,7 @@
+             return -1;
+         c0->shared_dirs[c0->shared_dir_count++] = directory;
+         View *first = &views[shared_seen[i].first_view];
+-        shared_seen[i].keeper = first->valid && first->cr3 == shared_seen[i].first_cr3 && first->cpl == v->cpl ? shared_seen[i].first_view : (u32)(v - views);
++        shared_seen[i].keeper = first->valid == 1 && first->cr3 == shared_seen[i].first_cr3 && first->cpl == v->cpl ? shared_seen[i].first_view : (u32)(v - views);
+         views[shared_seen[i].keeper].keeper = 1;
+         return (int)i;
+     }
+@@ -2755,7 +2933,7 @@
+     walk_any_tables = true; // it may be a dead process's, with its tables freed and poisoned
+     Walk own = x86_walk(k->cr3, va, 0, false);
+     walk_any_tables = false;
+-    if (!k->valid || shared_domain_of_walk(&own, va, directory) != directory) {
++    if (k->valid != 1 || shared_domain_of_walk(&own, va, directory) != directory) {
+         k->keeper = 0;
+         shared_seen[row].keeper = (u32)(v - views);
+         k = v;
+@@ -2849,6 +3027,122 @@
+     }
+ }
+ 
++// Whether view x's shadow already leads to va's leaf slot, through tables that mirror the ones walk w read. If mark, marks that slot as mark_x_slot does.
++// Under mon_read_lock. A guest table write takes this same pt_lock around both its store and its zap, so it either sees the mark or came first, and then
++// the caller's walk afterwards sees the store.
++static bool x_slot_ready_concurrent(View *x, u64 va, const Walk *w, bool mark) {
++    LOCK_OR_READ_REQUIRED();
++    if (!w->ok || w->walk_mode != 0)
++        return false;
++    u32 xi = (u32)(x - views);
++    u64 root = x->cr3 & ~0xfffULL;
++    if (root >= c->ram_size || !(__atomic_load_n(&page_info[root >> 12], __ATOMIC_ACQUIRE) & PI_PT))
++        return false;
++    pt_lock_acquire_one(pt_lock_bucket(xi, va >> 21));
++    bool ready = false;
++    u64 table_va = (va >> 47) ? x->root1 : x->root0;
++    for (int level = 3; level > 0; level--) {
++        u64 e = __atomic_load_n(&((u64 *)table_va)[(va >> (12 + 9 * level)) & 0x1ff], __ATOMIC_ACQUIRE);
++        if (!is_table_desc(e))
++            goto out;
++        table_va = IPA_TO_VA(e & PTE_ADDR);
++        ShadowDesc *d = &desc[pool_index((void *)table_va)];
++        u64 mirrored = level > w->leaf_level ? (w->read[level] & X_ADDR) : ~0ULL;
++        if (d->guest_table != mirrored)
++            goto out;
++        if (__atomic_load_n(&d->writes, __ATOMIC_RELAXED))
++            __atomic_store_n(&d->writes, 0u, __ATOMIC_RELAXED);
++    }
++    if (mark) {
++        u64 *slot = &((u64 *)table_va)[(va >> 12) & 0x1ff];
++        if ((*slot & 1) && (*slot & PTE_CONT))
++            break_cont_group(slot, &desc[pool_index(slot)], true);
++        if (!(*slot & PTE_X_MARK))
++            *slot |= PTE_X_MARK;
++    }
++    ready = true;
++out:
++    pt_locks_release_all();
++    return ready;
++}
++
++// shared_mark, as far as it goes without choosing another keeper.
++static bool shared_mark_concurrent(int row, u64 va) {
++    u64 directory = shared_seen[row].directory;
++    View *k = &views[shared_seen[row].keeper];
++    if (k->valid != 1 || !k->keeper)
++        return false;
++    walk_any_tables = true; // as in shared_mark
++    Walk own = x86_walk(k->cr3, va, 0, false);
++    walk_any_tables = false;
++    return shared_domain_of_walk(&own, va, directory) == directory && x_slot_ready_concurrent(k, va, &own, true);
++}
++
++// What translate_here does under mon_lock once the host has a block, for the usual case where the frames are protected and the shadow tables are there already, so
++// that all that is left is to mark the slots and look at the mapping once more. Readers don't exclude each other, and starting a program makes tens of thousands of
++// these on every vCPU at once. False: nothing is wrong, but the rest needs mon_lock. The marks made so far are harmless and are made again.
++static bool translate_register_concurrent(View *v, u64 rip, const Walk *w, int shared, u64 f0, u64 f1) {
++    if (!smp || c->global_mon_lock || is_legacy32() || w->walk_mode != 0 || !(f0 & 1))
++        return false;
++    bool done = false;
++    mon_read_lock();
++    u64 frames[2] = {f0, f1};
++    for (int i = 0; i < 2; i++) // cleared only under mon_lock, together with the kill
++        if ((frames[i] & 1) && (__atomic_load_n(&page_info[frames[i] >> 12], __ATOMIC_ACQUIRE) & (PI_CODE | PI_HOT_SMC)) != PI_CODE)
++            goto out;
++    for (u32 cpu = 0; cpu < c0->vcpu_count; cpu++) {
++        MonCpu *m = (MonCpu *)(PRIV_VA + OFF_MON_CPU + cpu * CTX_SLOT);
++        u64 held = __atomic_load_n(&m->smc_held, __ATOMIC_ACQUIRE);
++        if (m != me && held && (held == (f0 & ~1ULL) + 1 || held == (f1 & ~1ULL) + 1))
++            goto out;
++    }
++    u64 root = v->cr3 & ~0xfffULL, next_va = (rip & ~0xfffULL) + 4096;
++    if (root >= c->ram_size || !(__atomic_load_n(&page_info[root >> 12], __ATOMIC_ACQUIRE) & PI_PT))
++        goto out;
++    Walk w2 = {0};
++    if (f1) {
++        w2 = x86_walk(c->cr3, next_va, 0, false);
++        if (!w2.ok)
++            goto out;
++    }
++    bool high_kernel = c->cpl == 0 && (rip >> 47);
++    if (shared >= 0) {
++        if (!v->sees_shared || !x_slot_ready_concurrent(v, rip, w, false) || !shared_mark_concurrent(shared, rip) ||
++            (f1 && !shared_mark_concurrent(shared, next_va)))
++            goto out;
++    } else {
++        View *keeper = 0;
++        if (high_kernel) {
++            for (u32 i = 0; i < domain_keeper_count && !keeper; i++)
++                if (domain_keepers[i].target == (w->read[3] & X_ADDR))
++                    keeper = &views[domain_keepers[i].view];
++            if (!keeper)
++                goto out;
++        }
++        if (high_kernel && c->share_user) {
++            if (!v->sees_shared || !x_slot_ready_concurrent(v, rip, w, false) || !x_slot_ready_concurrent(keeper, rip, w, true) ||
++                (f1 && !x_slot_ready_concurrent(keeper, next_va, &w2, true)))
++                goto out;
++        } else if (!x_slot_ready_concurrent(v, rip, w, true) || (keeper && keeper != v && !x_slot_ready_concurrent(keeper, rip, w, true)) ||
++                   (f1 && !x_slot_ready_concurrent(v, next_va, &w2, true))) {
++            goto out;
++        }
++    }
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
++    if (!now.ok || (now.gpa & ~0xfffULL) != (f0 & ~1ULL))
++        goto out;
++    if (f1) {
++        Walk next = x86_walk(c->cr3, next_va, 16 | (c->cpl == 3 ? 4 : 0), false);
++        if (!next.ok || (next.gpa & ~0xfffULL) != (f1 & ~1ULL))
++            goto out;
++    }
++    done = true;
++out:
++    mon_read_unlock();
++    return done;
++}
++
+ static u64 translate_here(u64 rip, u64 site, u32 kind, bool single) {
+     stack_check();
+     if (is_legacy32())
+@@ -2894,10 +3188,18 @@
+         if ((c->cpl == 3 || (maybe_compat && c->cpl == 0)) &&
+             (maybe_compat || (!c->compat && rip >= SHARED_USER_BASE && rip < SHARED_USER_END - 4096)) &&
+             w.leaf_level <= (maybe_compat ? 0 : 1)) {
+-            mon_lock();
+-            me->lock_site = 2;
+-            shared = shared_row(&w, v, rip);
+-            mon_unlock();
++            bool known = false;
++            if (smp && !c->global_mon_lock) {
++                mon_read_lock();
++                known = shared_row_peek(&w, v, rip, &shared);
++                mon_read_unlock();
++            }
++            if (!known) {
++                mon_lock();
++                me->lock_site = 2;
++                shared = shared_row(&w, v, rip);
++                mon_unlock();
++            }
+         }
+     }
+     c->req_a[0] = c->view;
+@@ -2925,6 +3227,8 @@
+     if (single)
+         return c->req_r[0]; // runs once and stays unregistered: nothing to protect, and its page must stay writable
+     u64 tr_arm = c->req_r[0], tr_f0 = c->req_r[2], tr_f1 = c->req_r[3];
++    if (tr_arm && translate_register_concurrent(v, rip, &w, shared, tr_f0, tr_f1))
++        return tr_arm;
+     mon_lock();
+     me->lock_site = 3;
+     // A vCPU writing a code frame gets to finish first. Otherwise another calling into that frame translates and protects it again before the one-off store runs, and the
+@@ -3302,7 +3606,8 @@
+             if (v_nonpae32)
+                 continue; // PD is mirrored at level == 1 (1 GiB quads)
+             // The user half of a root going to zero with nobody in it: the address space is gone and its frame is being cleared, one trap per slot. It rebuilds if it was not gone.
+-            if (nobody_home && i < 256 && !*(u64 *)RAM((u64)fr << 12 | (u64)i << 3) && !v->keeper) {
++            // One that is retiring already goes when view_retire is through with it, which still reads its tables.
++            if (nobody_home && v->valid == 1 && i < 256 && !*(u64 *)RAM((u64)fr << 12 | (u64)i << 3) && !v->keeper) {
+                 view_drop(d->view);
+                 zap_why = KILL_PT_LEAF;
+                 next = mirror_head[fr];
+@@ -5920,7 +6225,7 @@
+     if (__builtin_expect(peer_1 && me->pin[is_user] == peer_1, 1)) {
+         u32 vi = peer_1 - 1u;
+         View *v = &views[vi];
+-        if (__builtin_expect(v->valid && v->cr3 == old->cr3 && v->cpl == mode, 1)) {
++        if (__builtin_expect(v->valid == 1 && v->cr3 == old->cr3 && v->cpl == mode, 1)) {
+             view_activate_ring_fast(old_idx, old, vi, v, mode);
+             return;
+         }
+diff -ruN a/engine/Sources/CEngine/include/tr_profile.h b/engine/Sources/CEngine/include/tr_profile.h
+--- a/engine/Sources/CEngine/include/tr_profile.h
++++ b/engine/Sources/CEngine/include/tr_profile.h
+@@ -38,6 +38,7 @@
+     uint64_t irets;
+     uint64_t smc_events;
+     uint64_t mon_wait_ticks;
++    uint64_t mon_hold_ticks[6];   // EngineCtx.stat_mon_hold, by lock_site
+     uint64_t hc_count[32];
+     uint64_t hc_ticks[32];
+     uint64_t svc_count[128];
+diff -ruN a/engine/Sources/CEngine/include/translation_lock.h b/engine/Sources/CEngine/include/translation_lock.h
+--- a/engine/Sources/CEngine/include/translation_lock.h
++++ b/engine/Sources/CEngine/include/translation_lock.h
+@@ -0,0 +1,24 @@
++// The lock around the shared code cache. It is held for a few microseconds at a time and taken over a hundred thousand times a second while programs start, so a
++// waiter spins briefly before it lets the kernel put it to sleep. A sleeping waiter costs far more than the wait: every hand-off then goes through the scheduler.
++#pragma once
++#include <os/lock.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++static inline bool translation_lock_try(os_unfair_lock_t lock) { return os_unfair_lock_trylock(lock); }
++
++static inline void translation_lock_wait(os_unfair_lock_t lock) {
++    for (uint32_t tries = 0; tries < 96; tries++) {
++        if (__atomic_load_n(&lock->_os_unfair_lock_opaque, __ATOMIC_RELAXED) == 0 && os_unfair_lock_trylock(lock))
++            return;
++#if defined(__aarch64__)
++        __asm__ volatile("isb"); // a pause of some tens of nanoseconds, which also keeps the line quiet for the owner
++#endif
++    }
++    if (__builtin_available(macOS 15.0, *))
++        os_unfair_lock_lock_with_flags(lock, OS_UNFAIR_LOCK_FLAG_ADAPTIVE_SPIN); // goes on spinning only while the owner is on a core
++    else
++        os_unfair_lock_lock(lock);
++}
++
++static inline void translation_lock_release(os_unfair_lock_t lock) { os_unfair_lock_unlock(lock); }
+diff -ruN a/engine/Sources/CEngine/tr_profile.c b/engine/Sources/CEngine/tr_profile.c
+--- a/engine/Sources/CEngine/tr_profile.c
++++ b/engine/Sources/CEngine/tr_profile.c
+@@ -782,7 +782,7 @@
+         qsort(el1_tab, el1_cnt, sizeof(El1Agg), cmp_el1_agg_desc);
+ 
+     double tot_vcpu_s = 0.0, tot_el1_svc_s = 0.0, tot_el1_dabt_s = 0.0, tot_el1_irq_s = 0.0, tot_el1_hvc_s = 0.0;
+-    double tot_hc_s[32] = {0}, tot_hc_sum_s = 0.0, tot_tr_wait_s = 0.0, tot_mon_wait_s = 0.0;
++    double tot_hc_s[32] = {0}, tot_hc_sum_s = 0.0, tot_tr_wait_s = 0.0, tot_mon_wait_s = 0.0, tot_mon_hold_s[6] = {0};
+     uint64_t tot_hc_cnt[32] = {0}, tot_svc_cnt[128] = {0};
+     uint64_t tot_exits = 0, tot_fills = 0, tot_cr3 = 0, tot_syscalls = 0, tot_irets = 0, tot_smc = 0;
+ 
+@@ -798,6 +798,8 @@
+             tot_el1_hvc_s  += (double)diff_u64(c->el1_hvc_ticks,       b ? b->el1_hvc_ticks : 0) / PROF_TICK_HZ;
+             tot_tr_wait_s  += (double)diff_u64(c->translator_wait_ticks, b ? b->translator_wait_ticks : 0) / PROF_TICK_HZ;
+             tot_mon_wait_s += (double)diff_u64(c->mon_wait_ticks,      b ? b->mon_wait_ticks : 0) / PROF_TICK_HZ;
++            for (int h = 0; h < 6; h++)
++                tot_mon_hold_s[h] += (double)diff_u64(c->mon_hold_ticks[h], b ? b->mon_hold_ticks[h] : 0) / PROF_TICK_HZ;
+             tot_exits      += diff_u64(c->vm_exits,     b ? b->vm_exits : 0);
+             tot_fills      += diff_u64(c->shadow_fills, b ? b->shadow_fills : 0);
+             tot_cr3        += diff_u64(c->cr3_writes,   b ? b->cr3_writes : 0);
+@@ -851,6 +853,8 @@
+             fprintf(ftxt, "  EL1_IRQ        : %8.3f s (%5.1f%%)\n", tot_el1_irq_s,  100.0 * tot_el1_irq_s / act_d);
+             fprintf(ftxt, "  HVF_Host(nonHLT): %7.3f s (%5.1f%%)  [translatorWait=%.3fs monWait=%.3fs]\n",
+                     tot_hc_sum_s, 100.0 * tot_hc_sum_s / act_d, tot_tr_wait_s, tot_mon_wait_s);
++            fprintf(ftxt, "  Monitor writer lock held: other %.3fs, view switch %.3fs, before translating %.3fs, after %.3fs, fault %.3fs, table store %.3fs\n",
++                    tot_mon_hold_s[0], tot_mon_hold_s[1], tot_mon_hold_s[2], tot_mon_hold_s[3], tot_mon_hold_s[4], tot_mon_hold_s[5]);
+             fprintf(ftxt, "  (EL1_HVC_sub=%.3fs, vm_exits=%" PRIu64 ", fills=%" PRIu64 ", cr3=%" PRIu64
+                           ", syscalls=%" PRIu64 ", irets=%" PRIu64 ", smc=%" PRIu64 ")\n",
+                     tot_el1_hvc_s, tot_exits, tot_fills, tot_cr3, tot_syscalls, tot_irets, tot_smc);
+diff -ruN a/engine/Sources/Engine/Engine.swift b/engine/Sources/Engine/Engine.swift
+--- a/engine/Sources/Engine/Engine.swift
++++ b/engine/Sources/Engine/Engine.swift
+@@ -1627,6 +1627,9 @@
+             snap.irets = c.stat_iret
+             snap.smc_events = c.stat_smc
+             snap.mon_wait_ticks = c.stat_mon_wait
++            withUnsafeMutableBytes(of: &snap.mon_hold_ticks) { dst in
++                withUnsafeBytes(of: c.stat_mon_hold) { dst.copyMemory(from: $0) }
++            }
+             withUnsafeMutableBytes(of: &snap.hc_count) { dst in
+                 eng.hostCallCount.withUnsafeBytes { dst.copyMemory(from: $0) }
+             }
+diff -ruN a/engine/Sources/Engine/TranslationLock.swift b/engine/Sources/Engine/TranslationLock.swift
+--- a/engine/Sources/Engine/TranslationLock.swift
++++ b/engine/Sources/Engine/TranslationLock.swift
+@@ -1,41 +1,22 @@
++import CEngine
+ import Foundation
+ 
+-/// All vCPUs publish into one code cache. Block on contention rather than
+-/// burning a host core spinning while the lock owner has been descheduled.
++/// All vCPUs publish into one code cache, in critical sections of a few microseconds. A waiter spins for about that long, then
++/// blocks, so that no host core burns while the owner has been descheduled. See translation_lock.h.
+ final class TranslationLock: @unchecked Sendable {
+-    private let mutex: UnsafeMutablePointer<pthread_mutex_t>
++    private let word: UnsafeMutablePointer<os_unfair_lock>
+ 
+-    init() throws { mutex = try Self.makeMutex() }
+-
+-    private static func makeMutex() throws -> UnsafeMutablePointer<pthread_mutex_t> {
+-        var attributes = pthread_mutexattr_t()
+-        var status = pthread_mutexattr_init(&attributes)
+-        guard status == 0 else { throw EngineError.stop("translator mutex attributes: \(status)") }
+-        defer { pthread_mutexattr_destroy(&attributes) }
+-        // First-fit avoids reserving every short critical section for a
+-        // sleeping waiter. A launch can make all vCPUs request translations;
+-        // strict FIFO hand-off then pays a scheduler round trip at each one.
+-        // Mutual exclusion and the cache-reset gate are unchanged.
+-        status = pthread_mutexattr_setpolicy_np(&attributes, PTHREAD_MUTEX_POLICY_FIRSTFIT_NP)
+-        guard status == 0 else { throw EngineError.stop("translator mutex policy: \(status)") }
+-        let result = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
+-        result.initialize(to: pthread_mutex_t())
+-        status = pthread_mutex_init(result, &attributes)
+-        guard status == 0 else {
+-            result.deinitialize(count: 1)
+-            result.deallocate()
+-            throw EngineError.stop("translator mutex: \(status)")
+-        }
+-        return result
++    init() throws {
++        word = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
++        word.initialize(to: os_unfair_lock())
+     }
+ 
+-    @inline(__always) func tryLock() -> Bool { pthread_mutex_trylock(mutex) == 0 }
+-    @inline(__always) func lock() { pthread_mutex_lock(mutex) }
+-    @inline(__always) func unlock() { pthread_mutex_unlock(mutex) }
++    @inline(__always) func tryLock() -> Bool { translation_lock_try(word) }
++    @inline(__always) func lock() { if !translation_lock_try(word) { translation_lock_wait(word) } }
++    @inline(__always) func unlock() { translation_lock_release(word) }
+ 
+     deinit {
+-        pthread_mutex_destroy(mutex)
+-        mutex.deinitialize(count: 1)
+-        mutex.deallocate()
++        word.deinitialize(count: 1)
++        word.deallocate()
+     }
+ }
+diff -ruN a/engine/Tests/run-all.sh b/engine/Tests/run-all.sh
+--- a/engine/Tests/run-all.sh
++++ b/engine/Tests/run-all.sh
+@@ -24,16 +24,18 @@
+     echo "FAIL supervisor/user segment policies"
+     fail=1
+ fi
++# Outside the package the C part of the lock comes in as a header, not as the module CEngine.
++grep -v '^import CEngine' "$here/../Sources/Engine/TranslationLock.swift" > "$policy/TranslationLock.swift"
+ if xcrun swiftc -O -target arm64-apple-macosx11.0 \
+-    "$here/../Sources/Engine/TranslationLock.swift" \
+-    "$here/translation-lock.swift" -o "$policy/translation-lock" && "$policy/translation-lock"; then
++    -import-objc-header "$here/../Sources/CEngine/include/translation_lock.h" \
++    "$policy/TranslationLock.swift" "$here/translation-lock.swift" -o "$policy/translation-lock" && "$policy/translation-lock"; then
+     echo "pass host translator lock"
+ else
+     echo "FAIL host translator lock"
+     fail=1
+ fi
+ rm -f "$policy/check"
+-rm -f "$policy/translation-lock"
++rm -f "$policy/translation-lock" "$policy/TranslationLock.swift"
+ if clang -O2 -Wall -Wextra -Werror -I"$here/../Sources/CEngine/include" \
+     "$here/../Sources/CEngine/latency.c" "$here/latency-ring.c" -o "$policy/latency-ring" && "$policy/latency-ring"; then
+     echo "pass bounded host latency recorder"
+diff -ruN a/engine/Tests/x86/kernel/smp.c b/engine/Tests/x86/kernel/smp.c
+--- a/engine/Tests/x86/kernel/smp.c
++++ b/engine/Tests/x86/kernel/smp.c
+@@ -1185,6 +1185,128 @@
+         puts_("PASS ring 3 together\n");
+ }
+ 
++// ---- More address spaces than the monitor has views for ----
++// Each has code and data of its own at the same addresses, and shares ring 3 code with the others below one page directory, as programs share a system library.
++// A vCPU takes a space, enters it, checks that it sees that space's code and data and nobody else's, and leaves it changed: code stored over, pages swapped, or the
++// whole space rebuilt with its frames in other roles, as after a program's end.
++#define SPACES 400
++#define SPACE_FRAMES 16
++#define SPACE_VA 0x0000004000000000ULL
++#define SPACE_LIB(s) (((s) & 1) ? 0x00007FFF00000000ULL : 0x00007FFB00000000ULL) // the first is the range the engine shares by directory, the second by frame
++static struct {
++    volatile u32 lock;
++    u32 turn, code[4], data[2];
++    u64 frame[SPACE_FRAMES], root;
++} space[SPACES];
++static u64 lib_directory;
++static volatile u32 spaces_ready;
++static u64 space_frame(u32 s, u32 role) { return space[s].frame[(role + space[s].turn) % SPACE_FRAMES]; }
++static u32 space_seq;
++static void space_build(u32 s) {
++    space[s].turn++;
++    for (u32 i = 0; i < SPACE_FRAMES; i++) {
++        u64 n = 512, *at = phys(space[s].frame[i]);
++        __asm__ volatile("rep stosq" : "+D"(at), "+c"(n) : "a"(0ULL) : "memory");
++    }
++    u64 root = space_frame(s, 0), pdpt = space_frame(s, 1), pd = space_frame(s, 2), pt = space_frame(s, 3), upper = space_frame(s, 4);
++    for (u32 i = 256; i < 512; i++)
++        phys(root)[i] = phys(boot_root)[i];
++    phys(root)[(SPACE_VA >> 39) & 511] = pdpt | P | W | U;
++    phys(root)[(SPACE_LIB(s) >> 39) & 511] = upper | P | W | U;
++    phys(upper)[(SPACE_LIB(s) >> 30) & 511] = lib_directory | P | W | U;
++    phys(pdpt)[(SPACE_VA >> 30) & 511] = pd | P | W | U;
++    phys(pd)[(SPACE_VA >> 21) & 511] = pt | P | W | U;
++    for (u32 i = 0; i < 4; i++) {
++        space[s].code[i] = __atomic_add_fetch(&space_seq, 1, __ATOMIC_RELAXED);
++        phys(pt)[i] = space_frame(s, 5 + i) | P | W;
++        write_code_mov_ret(PHYSMAP + space_frame(s, 5 + i) + 64 * i, space[s].code[i]);
++    }
++    for (u32 i = 0; i < 2; i++) {
++        space[s].data[i] = __atomic_add_fetch(&space_seq, 1, __ATOMIC_RELAXED);
++        phys(pt)[8 + i] = space_frame(s, 9 + i) | P | W | NX;
++        *(u32 *)phys(space_frame(s, 9 + i)) = space[s].data[i];
++    }
++    for (u32 i = 0; i < 2; i++)
++        phys(pt)[16 + i] = space_frame(s, 11 + i) | P | W | U | NX;
++    space[s].root = root;
++}
++
++static void test_spaces(u32 me) {
++    extern u64 enter_user_args(u64, u64, u64, u64, u64);
++    u64 bad_code = 0, bad_data = 0, visits = 0, seed = 0x9E3779B97F4A7C15ULL * (me + 1);
++    barrier();
++    if (me == 0) {
++        lib_directory = frame_alloc();
++        u64 pt = frame_alloc(), code = frame_alloc();
++        phys(lib_directory)[(SPACE_LIB(0) >> 21) & 511] = pt | P | W | U;
++        phys(pt)[(SPACE_LIB(0) >> 12) & 511] = code | P | U;
++        memcpy(phys(code), user_blob, (u64)(user_blob_end - user_blob));
++        for (u32 s = 0; s < SPACES; s++) {
++            for (u32 i = 0; i < SPACE_FRAMES; i++)
++                space[s].frame[i] = frame_alloc();
++            space_build(s);
++        }
++    }
++    barrier();
++    for (u32 round = 0; round < 8000; round++) {
++        seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
++        u32 s = (u32)(seed >> 20) % ((seed >> 60) ? SPACES : 24), r = (u32)(seed >> 40) & 63;
++        if (__atomic_exchange_n(&space[s].lock, 1, __ATOMIC_ACQUIRE))
++            continue;
++        visits++;
++        write_cr3(space[s].root);
++        for (u32 pass = 0; pass < 2; pass++) {
++            for (u32 i = 0; i < 4; i++)
++                bad_code += ((CodeFn)(SPACE_VA + i * 4096 + 64 * i))() != space[s].code[i];
++            for (u32 i = 0; i < 2; i++)
++                bad_data += *(volatile u32 *)(SPACE_VA + (8 + i) * 4096) != space[s].data[i];
++            if (pass || r >= 24)
++                break;
++            u64 pt = space_frame(s, 3);
++            u32 i = r & 3, v = __atomic_add_fetch(&space_seq, 1, __ATOMIC_RELAXED);
++            if (r < 8) { // new code in the same frame
++                write_code_mov_ret((r & 4) ? SPACE_VA + i * 4096 + 64 * i : PHYSMAP + (phys(pt)[i] & ADDR) + 64 * i, v);
++                space[s].code[i] = v;
++                serialize();
++            } else if (r < 16) { // the page now lies in another frame, where the old one's code never was
++                u64 other = space_frame(s, 13), old = phys(pt)[i];
++                if ((old & ADDR) == other)
++                    other = space_frame(s, 5 + i);
++                write_code_mov_ret(PHYSMAP + other + 64 * i, v);
++                bool busy = false;
++                for (u32 k = 0; k < 4; k++)
++                    busy = busy || (k != i && (phys(pt)[k] & ADDR) == other);
++                if (busy)
++                    continue;
++                phys(pt)[i] = other | P | W;
++                invlpg(SPACE_VA + i * 4096);
++                space[s].code[i] = v;
++            } else { // data stored and moved
++                u64 a = phys(pt)[8], b = phys(pt)[9];
++                phys(pt)[8] = b, phys(pt)[9] = a;
++                invlpg(SPACE_VA + 8 * 4096);
++                invlpg(SPACE_VA + 9 * 4096);
++                *(volatile u32 *)(SPACE_VA + 8 * 4096) = v;
++                space[s].data[1] = space[s].data[0];
++                space[s].data[0] = v;
++            }
++        }
++        if (r >= 40)
++            enter_user_args(SPACE_LIB(s), SPACE_VA + 18 * 4096 - 256, (u64)&percpu[me].enter_rsp, 2, 1);
++        write_cr3(boot_root);
++        if (r >= 24 && r < 34)
++            space_build(s);
++        __atomic_store_n(&space[s].lock, 0, __ATOMIC_RELEASE);
++    }
++    CHECK(!bad_code, "another space's or old code run", bad_code);
++    CHECK(!bad_data, "another space's or old data read", bad_data);
++    barrier();
++    if (me == 0) {
++        say("  visits of the first vCPU to other address spaces: ", visits, "");
++        puts_("PASS more address spaces than views\n");
++    }
++}
++
+ // ---- Boot ----
+ static volatile u32 tables_ready;
+ void kmain(u64 ram, u64 me) {
+@@ -1249,6 +1371,7 @@
+     test_tables((u32)me);
+         test_cr3((u32)me);
+         test_user((u32)me);
++        test_spaces((u32)me);
+     }
+     barrier();
+     if (me == 0) {

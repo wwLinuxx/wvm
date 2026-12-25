@@ -1,0 +1,1193 @@
+--- a/block.c
++++ b/block.c
+@@ -5162,12 +5162,23 @@
+ {
+     BdrvAioNotifier *ban, *ban_next;
+     BdrvChild *child, *next;
++    int ret;
+ 
+     GLOBAL_STATE_CODE();
+     assert(!bs->refcnt);
+ 
+     bdrv_drained_begin(bs); /* complete I/O */
+-    bdrv_flush(bs);
++    ret = bdrv_flush(bs);
++    if (ret < 0) {
++        const char *name;
++        if (bs->filename[0]) {
++            name = bs->filename;
++        } else {
++            name = bdrv_get_node_name(bs);
++        }
++        error_report("Failed flush for '%s' during close: %s", name,
++                     strerror(-ret));
++    }
+     bdrv_drain(bs); /* in case flush left pending I/O */
+ 
+     if (bs->drv) {
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -2351,7 +2351,8 @@
+         fpunchhole.fp_offset = aiocb->aio_offset;
+         fpunchhole.fp_length = aiocb->aio_nbytes;
+         if (fcntl(s->fd, F_PUNCHHOLE, &fpunchhole) == -1) {
+-            ret = errno == ENODEV ? -ENOTSUP : -errno;
++            /* ENOTTY: a file system without holes, such as ExFAT */
++            ret = errno == ENODEV || errno == ENOTTY ? -ENOTSUP : -errno;
+         } else {
+             ret = 0;
+         }
+--- a/block/vhdx-log.c
++++ b/block/vhdx-log.c
+@@ -25,6 +25,7 @@
+ #include "qemu/error-report.h"
+ #include "qemu/bswap.h"
+ #include "qemu/memalign.h"
++#include "qemu/bitmap.h"
+ #include "vhdx.h"
+ 
+ 
+@@ -164,56 +165,6 @@
+     return ret;
+ }
+ 
+-/* Writes num_sectors to the log (all log sectors are 4096 bytes),
+- * from buffer 'buffer'.  Upon return, *sectors_written will contain
+- * the number of sectors successfully written.
+- *
+- * It is assumed that 'buffer' is at least 4096*num_sectors large.
+- *
+- * 0 is returned on success, -errno otherwise */
+-static int coroutine_fn GRAPH_RDLOCK
+-vhdx_log_write_sectors(BlockDriverState *bs, VHDXLogEntries *log,
+-                       uint32_t *sectors_written, void *buffer,
+-                       uint32_t num_sectors)
+-{
+-    int ret = 0;
+-    uint64_t offset;
+-    uint32_t write;
+-    void *buffer_tmp;
+-    BDRVVHDXState *s = bs->opaque;
+-
+-    ret = vhdx_user_visible_write(bs, s);
+-    if (ret < 0) {
+-        goto exit;
+-    }
+-
+-    write = log->write;
+-
+-    buffer_tmp = buffer;
+-    while (num_sectors) {
+-
+-        offset = log->offset + write;
+-        write = vhdx_log_inc_idx(write, log->length);
+-        if (write == log->read) {
+-            /* full */
+-            break;
+-        }
+-        ret = bdrv_co_pwrite(bs->file, offset, VHDX_LOG_SECTOR_SIZE, buffer_tmp, 0);
+-        if (ret < 0) {
+-            goto exit;
+-        }
+-        buffer_tmp += VHDX_LOG_SECTOR_SIZE;
+-
+-        log->write = write;
+-        *sectors_written = *sectors_written + 1;
+-        num_sectors--;
+-    }
+-
+-exit:
+-    return ret;
+-}
+-
+-
+ /* Validates a log entry header */
+ static bool vhdx_log_hdr_is_valid(VHDXLogEntries *log, VHDXLogEntryHeader *hdr,
+                                   BDRVVHDXState *s)
+@@ -246,7 +197,7 @@
+         goto exit;
+     }
+ 
+-    if (hdr->descriptor_count * sizeof(VHDXLogDescriptor) > hdr->entry_length) {
++    if (hdr->descriptor_count > hdr->entry_length / sizeof(VHDXLogDescriptor)) {
+         goto exit;
+     }
+ 
+@@ -360,6 +311,10 @@
+     }
+ 
+     desc_sectors = vhdx_compute_desc_sectors(hdr.descriptor_count);
++    if (desc_sectors > UINT32_MAX / VHDX_LOG_SECTOR_SIZE) {
++        ret = -EINVAL;
++        goto exit;
++    }
+     desc_entries = qemu_try_blockalign(bs->file->bs,
+                                        desc_sectors * VHDX_LOG_SECTOR_SIZE);
+     if (desc_entries == NULL) {
+@@ -418,12 +373,12 @@
+ vhdx_log_flush_desc(BlockDriverState *bs, VHDXLogDescriptor *desc,
+                     VHDXLogDataSector *data)
+ {
++    BDRVVHDXState *s = bs->opaque;
+     int ret = 0;
+     uint64_t seq, file_offset;
+     uint32_t offset = 0;
+     void *buffer = NULL;
+     uint64_t count = 1;
+-    int i;
+ 
+     buffer = qemu_blockalign(bs, VHDX_LOG_SECTOR_SIZE);
+ 
+@@ -469,11 +424,24 @@
+     file_offset = desc->file_offset;
+ 
+     /* count is only > 1 if we are writing zeroes */
+-    for (i = 0; i < count; i++) {
+-        ret = bdrv_pwrite_sync(bs->file, file_offset, VHDX_LOG_SECTOR_SIZE,
+-                               buffer, 0);
+-        if (ret < 0) {
+-            goto exit;
++    for (uint64_t i = 0; i < count; i++) {
++        if (bdrv_is_read_only(bs)) {
++            /* The BAT is in memory already. Nothing else can be replayed
++             * there, because the rest of the metadata was parsed before. */
++            if (file_offset < s->bat_offset ||
++                file_offset - s->bat_offset >
++                s->bat_rt.length - VHDX_LOG_SECTOR_SIZE) {
++                ret = -EPERM;
++                goto exit;
++            }
++            memcpy((uint8_t *)s->bat + (file_offset - s->bat_offset), buffer,
++                   VHDX_LOG_SECTOR_SIZE);
++        } else {
++            ret = bdrv_pwrite_sync(bs->file, file_offset, VHDX_LOG_SECTOR_SIZE,
++                                   buffer, 0);
++            if (ret < 0) {
++                goto exit;
++            }
+         }
+         file_offset += VHDX_LOG_SECTOR_SIZE;
+     }
+@@ -486,6 +454,8 @@
+ /* Flush the entire log (as described by 'logs') to the VHDX image
+  * file, and then set the log to 'empty' status once complete.
+  *
++ * With a read-only file the log is replayed to s->bat only.
++ *
+  * The log entries should be validate prior to flushing */
+ static int GRAPH_RDLOCK
+ vhdx_log_flush(BlockDriverState *bs, BDRVVHDXState *s, VHDXLogSequence *logs)
+@@ -496,6 +466,7 @@
+     uint64_t new_file_size;
+     void *data = NULL;
+     int64_t file_length;
++    bool read_only = bdrv_is_read_only(bs);
+     VHDXLogDescEntries *desc_entries = NULL;
+     VHDXLogEntryHeader hdr_tmp = { 0 };
+ 
+@@ -503,9 +474,11 @@
+ 
+     data = qemu_blockalign(bs, VHDX_LOG_SECTOR_SIZE);
+ 
+-    ret = vhdx_user_visible_write(bs, s);
+-    if (ret < 0) {
+-        goto exit;
++    if (!read_only) {
++        ret = vhdx_user_visible_write(bs, s);
++        if (ret < 0) {
++            goto exit;
++        }
+     }
+ 
+     /* each iteration represents one log sequence, which may span multiple
+@@ -554,6 +527,10 @@
+             }
+         }
+         if (file_length < desc_entries->hdr.last_file_offset) {
++            if (read_only) {
++                ret = -EPERM;
++                goto exit;
++            }
+             new_file_size = desc_entries->hdr.last_file_offset;
+             if (new_file_size % (1 * MiB)) {
+                 /* round up to nearest 1MB boundary */
+@@ -571,6 +548,10 @@
+         }
+         qemu_vfree(desc_entries);
+         desc_entries = NULL;
++    }
++
++    if (read_only) {
++        goto exit;
+     }
+ 
+     ret = bdrv_flush(bs);
+@@ -749,8 +730,9 @@
+ /* Parse the replay log.  Per the VHDX spec, if the log is present
+  * it must be replayed prior to opening the file, even read-only.
+  *
+- * If read-only, we must replay the log in RAM (or refuse to open
+- * a dirty VHDX file read-only) */
++ * If read-only, the log is replayed in RAM: call this after the BAT was
++ * read. A log with changes to other metadata than the BAT, which only
++ * other programs write, still needs a file that can be written. */
+ int vhdx_parse_log(BlockDriverState *bs, BDRVVHDXState *s, bool *flushed,
+                    Error **errp)
+ {
+@@ -807,9 +789,10 @@
+     }
+ 
+     if (logs.valid) {
+-        if (bdrv_is_read_only(bs)) {
++        /* now flush the log */
++        ret = vhdx_log_flush(bs, s, &logs);
++        if (ret == -EPERM && bdrv_is_read_only(bs)) {
+             bdrv_refresh_filename(bs);
+-            ret = -EPERM;
+             error_setg(errp,
+                        "VHDX image file '%s' opened read-only, but "
+                        "contains a log that needs to be replayed",
+@@ -817,10 +800,7 @@
+             error_append_hint(errp,  "To replay the log, run:\n"
+                               "qemu-img check -r all '%s'\n",
+                               bs->filename);
+-            goto exit;
+         }
+-        /* now flush the log */
+-        ret = vhdx_log_flush(bs, s, &logs);
+         if (ret < 0) {
+             goto exit;
+         }
+@@ -854,230 +834,241 @@
+ 
+     vhdx_log_desc_le_export(desc);
+     vhdx_log_data_le_export(sector);
+-}
++}
++
++/*
++ * How the BAT gets to the disk
++ *
++ * A write to a new block changes the BAT in memory only and marks its sector
++ * of 4 KB in s->bat_dirty. The guest may lose such a write until it asks for a
++ * flush, as with every disk that has a write cache. vhdx_log_commit() then
++ * puts all changed sectors on the disk together. When the guest does not ask,
++ * a timer does so after one second, so that a crash of QEMU costs no more:
++ *
++ *   1. flush: the data of the new blocks, the new size of the file, and the
++ *      sectors that the last entry has put in their place, are stable
++ *   2. write one log entry with the new sectors
++ *   3. flush: from here on a replay of the log finds the new blocks
++ *   4. write the sectors to their place in the BAT, without a flush
++ *
++ * The log never needs more than its newest entry: step 1 has made everything
++ * stable that was in the one before. But when a crash leaves only a part of an
++ * entry in the log, there must still be a complete one, because a log without
++ * any is a damaged file for other programs. So the entries go to the two halves
++ * of the first 1 MB of the log in turns, and the headers get the GUID of a new
++ * log after its first entry is stable. A replay of the older entry writes what
++ * is in the BAT already.
++ */
+ 
+-
+-static int coroutine_fn GRAPH_RDLOCK
+-vhdx_log_write(BlockDriverState *bs, BDRVVHDXState *s,
+-               void *data, uint32_t length, uint64_t offset)
++/* Takes up to VHDX_LOG_BAT_SECTORS changed sectors of the BAT into s->log.images. */
++static void vhdx_log_collect(BDRVVHDXState *s)
+ {
+-    int ret = 0;
+-    void *buffer = NULL;
+-    void *merged_sector = NULL;
+-    void *data_tmp, *sector_write;
+-    unsigned int i;
+-    int sector_offset;
+-    uint32_t desc_sectors, sectors, total_length;
+-    uint32_t sectors_written = 0;
+-    uint32_t aligned_length;
+-    uint32_t leading_length = 0;
+-    uint32_t trailing_length = 0;
+-    uint32_t partial_sectors = 0;
+-    uint32_t bytes_written = 0;
+-    uint64_t file_offset;
+-    int64_t file_length;
+-    VHDXHeader *header;
+-    VHDXLogEntryHeader new_hdr;
+-    VHDXLogDescriptor *new_desc = NULL;
+-    VHDXLogDataSector *data_sector = NULL;
+-    MSGUID new_guid = { 0 };
++    uint64_t nb_sectors = VHDX_BAT_SECTORS(s);
++    uint64_t sector = find_first_bit(s->bat_dirty, nb_sectors);
+ 
+-    header = s->headers[s->curr_header];
++    while (sector < nb_sectors && s->log.nb_images < VHDX_LOG_BAT_SECTORS) {
++        VHDXBatEntry *image = s->log.images +
++                              s->log.nb_images * VHDX_LOG_SECTOR_SIZE;
++        uint64_t first = sector * VHDX_BAT_ENTRIES_PER_SECTOR;
++        unsigned int i;
+ 
+-    /* need to have offset read data, and be on 4096 byte boundary */
+-
+-    if (length > header->log_length) {
+-        /* no log present.  we could create a log here instead of failing */
+-        ret = -EINVAL;
+-        goto exit;
++        for (i = 0; i < VHDX_BAT_ENTRIES_PER_SECTOR; i++) {
++            /* what is behind the last entry was not converted either */
++            image[i] = first + i < s->bat_entries
++                       ? cpu_to_le64(s->bat[first + i]) : s->bat[first + i];
++        }
++        s->log.image_sectors[s->log.nb_images++] = sector;
++        clear_bit(sector, s->bat_dirty);
++        sector = find_next_bit(s->bat_dirty, nb_sectors, sector + 1);
+     }
+-
+-    if (guid_eq(header->log_guid, zero_guid)) {
+-        vhdx_guid_generate(&new_guid);
+-        vhdx_update_headers(bs, s, false, &new_guid);
+-    } else {
+-        /* currently, we require that the log be flushed after
+-         * every write. */
+-        ret = -ENOTSUP;
+-        goto exit;
++    if (sector >= nb_sectors) {
++        s->bat_changed = false;
++        timer_del(s->bat_timer);
+     }
++}
+ 
+-    /* 0 is an invalid sequence number, but may also represent the first
+-     * log write (or a wrapped seq) */
+-    if (s->log.sequence == 0) {
+-        s->log.sequence = 1;
++/* The sectors did not get into the log: they are still to be written. */
++static void vhdx_log_uncollect(BDRVVHDXState *s)
++{
++    while (s->log.nb_images) {
++        vhdx_mark_bat_dirty(s, s->log.image_sectors[--s->log.nb_images] *
++                               VHDX_BAT_ENTRIES_PER_SECTOR);
+     }
++}
+ 
+-    sector_offset = offset % VHDX_LOG_SECTOR_SIZE;
+-    file_offset = QEMU_ALIGN_DOWN(offset, VHDX_LOG_SECTOR_SIZE);
++/* Upon return without an error the entry is stable. */
++static int coroutine_fn GRAPH_RDLOCK
++vhdx_log_write_entry(BlockDriverState *bs, BDRVVHDXState *s,
++                     uint64_t file_length)
++{
++    uint32_t count = s->log.nb_images;
++    uint32_t length = (1 + count) * VHDX_LOG_SECTOR_SIZE;
++    VHDXLogDescriptor *desc = s->log.entry + sizeof(VHDXLogEntryHeader);
++    VHDXLogDataSector *data = s->log.entry + VHDX_LOG_SECTOR_SIZE;
++    VHDXLogEntryHeader hdr;
++    uint32_t i;
++    int ret;
+ 
+-    aligned_length = length;
++    QEMU_BUILD_BUG_ON(sizeof(VHDXLogEntryHeader) +
++                      VHDX_LOG_BAT_SECTORS * sizeof(VHDXLogDescriptor) >
++                      VHDX_LOG_SECTOR_SIZE);
++    QEMU_BUILD_BUG_ON((1 + VHDX_LOG_BAT_SECTORS) * VHDX_LOG_SECTOR_SIZE >
++                      VHDX_LOG_MIN_SIZE / 2);
+ 
+-    /* add in the unaligned head and tail bytes */
+-    if (sector_offset) {
+-        leading_length = (VHDX_LOG_SECTOR_SIZE - sector_offset);
+-        leading_length = leading_length > length ? length : leading_length;
+-        aligned_length -= leading_length;
+-        partial_sectors++;
++    if (s->log.length < VHDX_LOG_MIN_SIZE) {
++        return -ENOTSUP;
+     }
+ 
+-    sectors = aligned_length / VHDX_LOG_SECTOR_SIZE;
+-    trailing_length = aligned_length - (sectors * VHDX_LOG_SECTOR_SIZE);
+-    if (trailing_length) {
+-        partial_sectors++;
++    /* With a new GUID all older entries are void. After an error the headers
++     * may have it already, so it stays the same until the log is closed. */
++    if (!s->log.has_guid) {
++        vhdx_guid_generate(&s->log.guid);
++        s->log.has_guid = true;
+     }
+ 
+-    sectors += partial_sectors;
+-
+-    file_length = bdrv_co_getlength(bs->file->bs);
+-    if (file_length < 0) {
+-        ret = file_length;
+-        goto exit;
++    /* 0 is an invalid sequence number */
++    if (s->log.sequence == 0) {
++        s->log.sequence = 1;
+     }
+ 
+-    /* sectors is now how many sectors the data itself takes, not
+-     * including the header and descriptor metadata */
++    hdr = (VHDXLogEntryHeader) {
++        .signature           = VHDX_LOG_SIGNATURE,
++        .entry_length        = length,
++        .tail                = s->log.next,
++        .sequence_number     = s->log.sequence,
++        .descriptor_count    = count,
++        .flushed_file_offset = file_length,
++        .last_file_offset    = file_length,
++        .log_guid            = s->log.guid,
++    };
++    vhdx_log_entry_hdr_le_export(&hdr);
+ 
+-    new_hdr = (VHDXLogEntryHeader) {
+-                .signature           = VHDX_LOG_SIGNATURE,
+-                .tail                = s->log.tail,
+-                .sequence_number     = s->log.sequence,
+-                .descriptor_count    = sectors,
+-                .reserved            = 0,
+-                .flushed_file_offset = file_length,
+-                .last_file_offset    = file_length,
+-                .log_guid            = header->log_guid,
+-              };
+-
+-
+-    desc_sectors = vhdx_compute_desc_sectors(new_hdr.descriptor_count);
+-
+-    total_length = (desc_sectors + sectors) * VHDX_LOG_SECTOR_SIZE;
+-    new_hdr.entry_length = total_length;
+-
+-    vhdx_log_entry_hdr_le_export(&new_hdr);
+-
+-    buffer = qemu_blockalign(bs, total_length);
+-    memcpy(buffer, &new_hdr, sizeof(new_hdr));
+-
+-    new_desc = buffer + sizeof(new_hdr);
+-    data_sector = buffer + (desc_sectors * VHDX_LOG_SECTOR_SIZE);
+-    data_tmp = data;
+-
+-    /* All log sectors are 4KB, so for any partial sectors we must
+-     * merge the data with preexisting data from the final file
+-     * destination */
+-    merged_sector = qemu_blockalign(bs, VHDX_LOG_SECTOR_SIZE);
+-
+-    for (i = 0; i < sectors; i++) {
+-        new_desc->signature       = VHDX_LOG_DESC_SIGNATURE;
+-        new_desc->sequence_number = s->log.sequence;
+-        new_desc->file_offset     = file_offset;
+-
+-        if (i == 0 && leading_length) {
+-            /* partial sector at the front of the buffer */
+-            ret = bdrv_co_pread(bs->file, file_offset, VHDX_LOG_SECTOR_SIZE,
+-                                merged_sector, 0);
+-            if (ret < 0) {
+-                goto exit;
+-            }
+-            memcpy(merged_sector + sector_offset, data_tmp, leading_length);
+-            bytes_written = leading_length;
+-            sector_write = merged_sector;
+-        } else if (i == sectors - 1 && trailing_length) {
+-            /* partial sector at the end of the buffer */
+-            ret = bdrv_co_pread(bs->file, file_offset + trailing_length,
+-                                VHDX_LOG_SECTOR_SIZE - trailing_length,
+-                                merged_sector + trailing_length, 0);
+-            if (ret < 0) {
+-                goto exit;
+-            }
+-            memcpy(merged_sector, data_tmp, trailing_length);
+-            bytes_written = trailing_length;
+-            sector_write = merged_sector;
+-        } else {
+-            bytes_written = VHDX_LOG_SECTOR_SIZE;
+-            sector_write = data_tmp;
+-        }
+-
+-        /* populate the raw sector data into the proper structures,
+-         * as well as update the descriptor, and convert to proper
+-         * endianness */
+-        vhdx_log_raw_to_le_sector(new_desc, data_sector, sector_write,
++    memset(s->log.entry, 0, VHDX_LOG_SECTOR_SIZE);
++    memcpy(s->log.entry, &hdr, sizeof(hdr));
++    for (i = 0; i < count; i++) {
++        desc[i].signature       = VHDX_LOG_DESC_SIGNATURE;
++        desc[i].file_offset     = s->bat_offset +
++                                  s->log.image_sectors[i] * VHDX_LOG_SECTOR_SIZE;
++        desc[i].sequence_number = s->log.sequence;
++        vhdx_log_raw_to_le_sector(&desc[i], &data[i],
++                                  s->log.images + i * VHDX_LOG_SECTOR_SIZE,
+                                   s->log.sequence);
+-
+-        data_tmp += bytes_written;
+-        data_sector++;
+-        new_desc++;
+-        file_offset += VHDX_LOG_SECTOR_SIZE;
+     }
+-
+-    /* checksum covers entire entry, from the log header through the
+-     * last data sector */
+-    vhdx_update_checksum(buffer, total_length,
++    vhdx_update_checksum(s->log.entry, length,
+                          offsetof(VHDXLogEntryHeader, checksum));
++    s->log.sequence++;
+ 
+-    /* now write to the log */
+-    ret = vhdx_log_write_sectors(bs, &s->log, &sectors_written, buffer,
+-                                 desc_sectors + sectors);
++    ret = bdrv_co_pwrite(bs->file, s->log.offset + s->log.next, length,
++                         s->log.entry, 0);
+     if (ret < 0) {
+-        goto exit;
++        return ret;
+     }
++    ret = bdrv_co_flush(bs->file->bs);
++    if (ret < 0) {
++        return ret;
++    }
+ 
+-    if (sectors_written != desc_sectors + sectors) {
+-        /* instead of failing, we could flush the log here */
+-        ret = -EINVAL;
+-        goto exit;
++    /* This entry is stable: the next one goes to the other half. */
++    s->log.next ^= VHDX_LOG_MIN_SIZE / 2;
++
++    if (!s->log.active) {
++        ret = vhdx_update_headers(bs, s, false, &s->log.guid);
++        if (ret < 0) {
++            return ret;
++        }
++        s->log.active = true;
+     }
++    return 0;
++}
+ 
+-    s->log.sequence++;
+-    /* write new tail */
+-    s->log.tail = s->log.write;
++/* Puts the sectors of the stable log entry in their place. If that fails, they
++ * stay in s->log.images, and the log entry must stay until it worked. */
++static int coroutine_fn GRAPH_RDLOCK
++vhdx_log_apply(BlockDriverState *bs, BDRVVHDXState *s)
++{
++    uint32_t i;
++    int ret;
+ 
+-exit:
+-    qemu_vfree(buffer);
+-    qemu_vfree(merged_sector);
+-    return ret;
++    for (i = 0; i < s->log.nb_images; i++) {
++        ret = bdrv_co_pwrite(bs->file, s->bat_offset + s->log.image_sectors[i] *
++                             VHDX_LOG_SECTOR_SIZE, VHDX_LOG_SECTOR_SIZE,
++                             s->log.images + i * VHDX_LOG_SECTOR_SIZE, 0);
++        if (ret < 0) {
++            return ret;
++        }
++    }
++    s->log.nb_images = 0;
++    return 0;
+ }
+ 
+-/* Perform a log write, and then immediately flush the entire log */
+-int coroutine_fn
+-vhdx_log_write_and_flush(BlockDriverState *bs, BDRVVHDXState *s,
+-                         void *data, uint32_t length, uint64_t offset)
++/*
++ * Makes all changes of the BAT stable, with the data that was written before.
++ *
++ * Returns 1 if there were any, 0 if not (then nothing was flushed), -errno on
++ * failure.
++ */
++int coroutine_fn vhdx_log_commit(BlockDriverState *bs, BDRVVHDXState *s)
+ {
+-    int ret = 0;
+-    VHDXLogSequence logs = { .valid = true,
+-                             .count = 1,
+-                             .hdr = { 0 } };
++    int64_t file_length;
++    int ret;
+ 
++    qemu_co_mutex_lock(&s->log.lock);
+ 
+-    /* Make sure data written (new and/or changed blocks) is stable
+-     * on disk, before creating log entry */
+-    ret = bdrv_co_flush(bs);
++    ret = vhdx_log_apply(bs, s);
+     if (ret < 0) {
+         goto exit;
+     }
+ 
+-    ret = vhdx_log_write(bs, s, data, length, offset);
+-    if (ret < 0) {
+-        goto exit;
+-    }
+-    logs.log = s->log;
++    while (s->bat_changed) {
++        if (!s->log.entry) {
++            s->log.images = qemu_blockalign(bs, VHDX_LOG_BAT_SECTORS *
++                                                VHDX_LOG_SECTOR_SIZE);
++            s->log.entry = qemu_blockalign(bs, (1 + VHDX_LOG_BAT_SECTORS) *
++                                               VHDX_LOG_SECTOR_SIZE);
++        }
+ 
+-    /* Make sure log is stable on disk */
+-    ret = bdrv_co_flush(bs);
+-    if (ret < 0) {
+-        goto exit;
+-    }
++        /* Other requests go on while this one waits for the disk, so work on
++         * a copy of the BAT. */
++        qemu_co_mutex_lock(&s->lock);
++        file_length = bdrv_co_getlength(bs->file->bs);
++        if (file_length >= 0) {
++            vhdx_log_collect(s);
++        }
++        qemu_co_mutex_unlock(&s->lock);
++        if (file_length < 0) {
++            ret = file_length;
++            goto exit;
++        }
+ 
+-    ret = vhdx_log_flush(bs, s, &logs);
+-    if (ret < 0) {
+-        goto exit;
++        ret = bdrv_co_flush(bs->file->bs);
++        if (ret == 0) {
++            ret = vhdx_log_write_entry(bs, s, file_length);
++        }
++        if (ret < 0) {
++            vhdx_log_uncollect(s);
++            goto exit;
++        }
++
++        ret = vhdx_log_apply(bs, s);
++        if (ret < 0) {
++            goto exit;
++        }
++        ret = 1;
+     }
+ 
+-    s->log = logs.log;
+-
+ exit:
++    qemu_co_mutex_unlock(&s->log.lock);
+     return ret;
+ }
+ 
++/* Leaves an empty log, so that other programs can read the file. All changes
++ * of the BAT must have been committed. After an error the log stays. */
++void vhdx_log_close(BlockDriverState *bs, BDRVVHDXState *s)
++{
++    if (s->log.active && !s->bat_changed && !s->log.nb_images &&
++        bdrv_flush(bs->file->bs) == 0) {
++        vhdx_log_reset(bs, s);
++        s->log.active = false;
++        s->log.has_guid = false;
++    }
++}
+--- a/block/vhdx.c
++++ b/block/vhdx.c
+@@ -26,6 +26,7 @@
+ #include "qemu/bswap.h"
+ #include "qemu/error-report.h"
+ #include "qemu/memalign.h"
++#include "qemu/bitmap.h"
+ #include "vhdx.h"
+ #include "migration/blocker.h"
+ #include "qemu/uuid.h"
+@@ -566,6 +567,16 @@
+ 
+         vhdx_region_entry_le_import(&rt_entry);
+ 
++        /*
++         * According to the VHDX spec, offset and length must be multiple
++         * of 1 MiB and offset must be at least 1 MiB.
++         */
++        if (!QEMU_IS_ALIGNED(rt_entry.file_offset, MiB) ||
++            !QEMU_IS_ALIGNED(rt_entry.length, MiB) || !rt_entry.file_offset) {
++            ret = -EINVAL;
++            goto fail;
++        }
++
+         /* check for region overlap between these entries, and any
+          * other memory regions in the file */
+         ret = vhdx_region_check(s, rt_entry.file_offset, rt_entry.length);
+@@ -815,6 +826,11 @@
+     }
+ 
+     s->virtual_disk_size = le64_to_cpu(s->virtual_disk_size);
++    if (s->virtual_disk_size > VHDX_MAX_IMAGE_SIZE) {
++        ret = -EFBIG;
++        goto exit;
++    }
++
+     s->logical_sector_size = le32_to_cpu(s->logical_sector_size);
+     s->physical_sector_size = le32_to_cpu(s->physical_sector_size);
+ 
+@@ -976,15 +992,90 @@
+     }
+ 
+     return ret;
++}
++
++static void coroutine_fn vhdx_bat_timer_entry(void *opaque)
++{
++    BlockDriverState *bs = opaque;
++
++    GRAPH_RDLOCK_GUARD();
++
++    /* after an error the timer runs again, and the next flush of the guest
++     * reports it */
++    vhdx_log_commit(bs, bs->opaque);
++    bdrv_dec_in_flight(bs);
++}
++
++static void vhdx_bat_timer_cb(void *opaque)
++{
++    BlockDriverState *bs = opaque;
++    BDRVVHDXState *s = bs->opaque;
++    Coroutine *co;
++
++    if (qatomic_read(&bs->quiesce_counter)) {
++        /* no new requests in a drained section */
++        timer_mod(s->bat_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
++                                VHDX_BAT_CHANGED_MS);
++        return;
++    }
++    co = qemu_coroutine_create(vhdx_bat_timer_entry, bs);
++    bdrv_inc_in_flight(bs);
++    qemu_coroutine_enter(co);
++}
++
++static void vhdx_drain_begin(BlockDriverState *bs)
++{
++    BDRVVHDXState *s = bs->opaque;
++
++    /* do now what the timer would do in the drained section */
++    if (s->bat_timer && timer_pending(s->bat_timer)) {
++        Coroutine *co = qemu_coroutine_create(vhdx_bat_timer_entry, bs);
++
++        timer_del(s->bat_timer);
++        bdrv_inc_in_flight(bs);
++        aio_co_enter(bdrv_get_aio_context(bs), co);
++    }
++}
++
++static void vhdx_detach_aio_context(BlockDriverState *bs)
++{
++    BDRVVHDXState *s = bs->opaque;
++
++    timer_free(s->bat_timer);
++    s->bat_timer = NULL;
+ }
+ 
++static void vhdx_attach_aio_context(BlockDriverState *bs,
++                                    AioContext *new_context)
++{
++    BDRVVHDXState *s = bs->opaque;
++
++    s->bat_timer = aio_timer_new(new_context, QEMU_CLOCK_REALTIME, SCALE_MS,
++                                 vhdx_bat_timer_cb, bs);
++    if (s->bat_changed) {
++        timer_mod(s->bat_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
++                                VHDX_BAT_CHANGED_MS);
++    }
++}
++
+ static void vhdx_close(BlockDriverState *bs)
+ {
+     BDRVVHDXState *s = bs->opaque;
++
++    vhdx_detach_aio_context(bs);
++    if (!bdrv_is_read_only(bs)) {
++        vhdx_log_close(bs, s);
++    }
+     qemu_vfree(s->headers[0]);
+     s->headers[0] = NULL;
+     qemu_vfree(s->headers[1]);
+     s->headers[1] = NULL;
++    qemu_vfree(s->log.entry);
++    s->log.entry = NULL;
++    qemu_vfree(s->log.images);
++    s->log.images = NULL;
++    g_free(s->bat_dirty);
++    s->bat_dirty = NULL;
+     qemu_vfree(s->bat);
+     s->bat = NULL;
+     qemu_vfree(s->parent_entries);
+@@ -1017,6 +1108,7 @@
+     s->first_visible_write = true;
+ 
+     qemu_co_mutex_init(&s->lock);
++    qemu_co_mutex_init(&s->log.lock);
+     QLIST_INIT(&s->regions);
+ 
+     /* validate the file signature */
+@@ -1041,9 +1133,11 @@
+         goto fail;
+     }
+ 
+-    ret = vhdx_parse_log(bs, s, &s->log_replayed_on_open, errp);
+-    if (ret < 0) {
+-        goto fail;
++    if (!bdrv_is_read_only(bs)) {
++        ret = vhdx_parse_log(bs, s, &s->log_replayed_on_open, errp);
++        if (ret < 0) {
++            goto fail;
++        }
+     }
+ 
+     ret = vhdx_open_region_tables(bs, s);
+@@ -1083,7 +1177,16 @@
+     if (ret < 0) {
+         goto fail;
+     }
++    s->bat_dirty = bitmap_new(VHDX_BAT_SECTORS(s));
++    vhdx_attach_aio_context(bs, bdrv_get_aio_context(bs));
+ 
++    if (bdrv_is_read_only(bs)) {
++        ret = vhdx_parse_log(bs, s, &s->log_replayed_on_open, errp);
++        if (ret < 0) {
++            goto fail;
++        }
++    }
++
+     /* endian convert populated BAT field entries */
+     for (i = 0; i < s->bat_entries; i++) {
+         s->bat[i] = le64_to_cpu(s->bat[i]);
+@@ -1116,9 +1219,39 @@
+ static int vhdx_reopen_prepare(BDRVReopenState *state,
+                                BlockReopenQueue *queue, Error **errp)
+ {
++    BlockDriverState *bs = state->bs;
++    BDRVVHDXState *s = bs->opaque;
++    int ret;
++
++    GLOBAL_STATE_CODE();
++    GRAPH_RDLOCK_GUARD_MAINLOOP();
++
++    if (state->flags & BDRV_O_RDWR) {
++        if (bdrv_is_read_only(bs) && s->log_replayed_on_open) {
++            error_setg(errp, "The log of the VHDX file must be replayed: open "
++                       "the file for writing from the start");
++            return -EPERM;
++        }
++        return 0;
++    }
++
++    /* the last chance to write */
++    if (!bdrv_is_read_only(bs)) {
++        ret = bdrv_flush(bs);
++        if (ret < 0) {
++            error_setg_errno(errp, -ret, "Cannot write the VHDX metadata");
++            return ret;
++        }
++        vhdx_log_close(bs, s);
++    }
+     return 0;
+ }
+ 
++static void vhdx_refresh_limits(BlockDriverState *bs, Error **errp)
++{
++    /* Smaller holes would cut the file into many small pieces */
++    bs->bl.pdiscard_alignment = 1 * MiB;
++}
+ 
+ /*
+  * Perform sector to block offset translations, to get various
+@@ -1149,6 +1282,7 @@
+ 
+     sinfo->bytes_avail = sinfo->sectors_avail << s->logical_sector_size_bits;
+ 
++    assert(sinfo->bat_idx < s->bat_entries);
+     sinfo->file_offset = s->bat[sinfo->bat_idx] & VHDX_BAT_FILE_OFF_MASK;
+ 
+     sinfo->block_offset = block_offset << s->logical_sector_size_bits;
+@@ -1294,9 +1428,7 @@
+  * Update the BAT table entry with the new file offset, and the new entry
+  * state */
+ static void vhdx_update_bat_table_entry(BlockDriverState *bs, BDRVVHDXState *s,
+-                                       VHDXSectorInfo *sinfo,
+-                                       uint64_t *bat_entry_le,
+-                                       uint64_t *bat_offset, int state)
++                                       VHDXSectorInfo *sinfo, int state)
+ {
+     /* The BAT entry is a uint64, with 44 bits for the file offset in units of
+      * 1MB, and 3 bits for the block state. */
+@@ -1314,10 +1446,6 @@
+     }
+ 
+     s->bat[sinfo->bat_idx] |= state & VHDX_BAT_STATE_BIT_MASK;
+-
+-    *bat_entry_le = cpu_to_le64(s->bat[sinfo->bat_idx]);
+-    *bat_offset = s->bat_offset + sinfo->bat_idx * sizeof(VHDXBatEntry);
+-
+ }
+ 
+ /* Per the spec, on the first write of guest-visible data to the file the
+@@ -1340,8 +1468,6 @@
+     BDRVVHDXState *s = bs->opaque;
+     VHDXSectorInfo sinfo;
+     uint64_t bytes_done = 0;
+-    uint64_t bat_entry = 0;
+-    uint64_t bat_entry_offset = 0;
+     QEMUIOVector hd_qiov;
+     struct iovec iov1 = { 0 };
+     struct iovec iov2 = { 0 };
+@@ -1395,10 +1521,19 @@
+                  * partially present
+                  */
+                 /* update block state to the newly specified state */
+-                vhdx_update_bat_table_entry(bs, s, &sinfo, &bat_entry,
+-                                            &bat_entry_offset,
++                vhdx_update_bat_table_entry(bs, s, &sinfo,
+                                             PAYLOAD_BLOCK_FULLY_PRESENT);
+-                bat_update = true;
++                if (use_zero_buffers) {
++                    bat_update = true;
++                } else {
++                    /*
++                     * The block reads as zeroes, so it is right in the BAT
++                     * from now on. Do not wait for the data: another write to
++                     * this block may be done earlier, and the next flush has
++                     * to cover it.
++                     */
++                    vhdx_mark_bat_dirty(s, sinfo.bat_idx);
++                }
+                 /*
+                  * Since we just allocated a block, file_offset is the
+                  * beginning of the payload block. It needs to be the
+@@ -1450,12 +1585,18 @@
+                     qemu_iovec_concat(&hd_qiov, qiov,  bytes_done,
+                                       sinfo.bytes_avail);
+                 }
+-                /* block exists, so we can just overwrite it */
+-                qemu_co_mutex_unlock(&s->lock);
++                /* block exists, so we can just overwrite it. But while this
++                 * request fills the rest of a new block with zeroes, nobody
++                 * else may write to it. */
++                if (!bat_update) {
++                    qemu_co_mutex_unlock(&s->lock);
++                }
+                 ret = bdrv_co_pwritev(bs->file, sinfo.file_offset,
+                                       sectors_to_write * BDRV_SECTOR_SIZE,
+                                       &hd_qiov, 0);
+-                qemu_co_mutex_lock(&s->lock);
++                if (!bat_update) {
++                    qemu_co_mutex_lock(&s->lock);
++                }
+                 if (ret < 0) {
+                     goto error_bat_restore;
+                 }
+@@ -1470,14 +1611,7 @@
+             }
+ 
+             if (bat_update) {
+-                /* this will update the BAT entry into the log journal, and
+-                 * then flush the log journal out to disk */
+-                ret =  vhdx_log_write_and_flush(bs, s, &bat_entry,
+-                                                sizeof(VHDXBatEntry),
+-                                                bat_entry_offset);
+-                if (ret < 0) {
+-                    goto exit;
+-                }
++                vhdx_mark_bat_dirty(s, sinfo.bat_idx);
+             }
+ 
+             nb_sectors -= sinfo.sectors_avail;
+@@ -1494,8 +1628,7 @@
+         /* keep metadata in sync, and restore the bat entry state
+          * if error. */
+         sinfo.file_offset = bat_prior_offset;
+-        vhdx_update_bat_table_entry(bs, s, &sinfo, &bat_entry,
+-                                    &bat_entry_offset, bat_state);
++        vhdx_update_bat_table_entry(bs, s, &sinfo, bat_state);
+     }
+ exit:
+     qemu_vfree(iov1.iov_base);
+@@ -1505,9 +1638,51 @@
+     return ret;
+ }
+ 
++static int coroutine_fn GRAPH_RDLOCK vhdx_co_flush(BlockDriverState *bs)
++{
++    BDRVVHDXState *s = bs->opaque;
++    int ret = vhdx_log_commit(bs, s);
+ 
++    if (ret == 0) {
++        ret = bdrv_co_flush(bs->file->bs);
++    }
++    return MIN(ret, 0);
++}
+ 
+ /*
++ * Gives the space of data that the guest has deleted back to the host. The
++ * block stays in the BAT and reads as zeroes, so no metadata changes; "convert"
++ * leaves such blocks out.
++ */
++static int coroutine_fn GRAPH_RDLOCK
++vhdx_co_pdiscard(BlockDriverState *bs, int64_t offset, int64_t bytes)
++{
++    BDRVVHDXState *s = bs->opaque;
++
++    if (!QEMU_IS_ALIGNED(offset | bytes, bs->bl.pdiscard_alignment)) {
++        return -ENOTSUP;
++    }
++
++    while (bytes > 0) {
++        VHDXSectorInfo sinfo;
++        int64_t n;
++
++        vhdx_block_translate(s, offset >> BDRV_SECTOR_BITS,
++                             MIN(bytes, s->block_size) >> BDRV_SECTOR_BITS,
++                             &sinfo);
++        n = sinfo.bytes_avail;
++        if ((s->bat[sinfo.bat_idx] & VHDX_BAT_STATE_BIT_MASK) ==
++            PAYLOAD_BLOCK_FULLY_PRESENT) {
++            /* only a hint: the guest needs no error when it does not work */
++            bdrv_co_pdiscard(bs->file, sinfo.file_offset, n);
++        }
++        offset += n;
++        bytes -= n;
++    }
++    return 0;
++}
++
++/*
+  * Create VHDX Headers
+  *
+  * There are 2 headers, and the highest sequence number will represent
+@@ -1709,7 +1884,6 @@
+     uint64_t data_file_offset;
+     uint64_t total_sectors = 0;
+     uint64_t sector_num = 0;
+-    uint64_t unused;
+     int block_state;
+     VHDXSectorInfo sinfo;
+     bool has_zero_init;
+@@ -1765,8 +1939,7 @@
+             sinfo.file_offset = data_file_offset +
+                                 (sector_num << s->logical_sector_size_bits);
+             sinfo.file_offset = ROUND_UP(sinfo.file_offset, MiB);
+-            vhdx_update_bat_table_entry(blk_bs(blk), s, &sinfo, &unused, &unused,
+-                                        block_state);
++            vhdx_update_bat_table_entry(blk_bs(blk), s, &sinfo, block_state);
+             s->bat[sinfo.bat_idx] = cpu_to_le64(s->bat[sinfo.bat_idx]);
+             sector_num += s->sectors_per_block;
+         }
+@@ -2173,7 +2346,7 @@
+ {
+     BDRVVHDXState *s = bs->opaque;
+ 
+-    if (s->log_replayed_on_open) {
++    if (s->log_replayed_on_open && !bdrv_is_read_only(bs)) {
+         result->corruptions_fixed++;
+     }
+ 
+@@ -2252,9 +2425,15 @@
+     .bdrv_open              = vhdx_open,
+     .bdrv_close             = vhdx_close,
+     .bdrv_reopen_prepare    = vhdx_reopen_prepare,
++    .bdrv_refresh_limits    = vhdx_refresh_limits,
+     .bdrv_child_perm        = bdrv_default_perms,
+     .bdrv_co_readv          = vhdx_co_readv,
+     .bdrv_co_writev         = vhdx_co_writev,
++    .bdrv_drain_begin       = vhdx_drain_begin,
++    .bdrv_detach_aio_context = vhdx_detach_aio_context,
++    .bdrv_attach_aio_context = vhdx_attach_aio_context,
++    .bdrv_co_flush          = vhdx_co_flush,
++    .bdrv_co_pdiscard       = vhdx_co_pdiscard,
+     .bdrv_co_create         = vhdx_co_create,
+     .bdrv_co_create_opts    = vhdx_co_create_opts,
+     .bdrv_co_get_info       = vhdx_co_get_info,
+--- a/block/vhdx.h
++++ b/block/vhdx.h
+@@ -18,6 +18,8 @@
+ #ifndef BLOCK_VHDX_H
+ #define BLOCK_VHDX_H
+ #include "qemu/units.h"
++#include "qemu/bitops.h"
++#include "qemu/timer.h"
+ 
+ #define DEFAULT_LOG_SIZE 1048576 /* 1MiB */
+ /* Note: can't use 1 * MiB, because it's passed to stringify() */
+@@ -161,6 +163,8 @@
+ /* ---- LOG ENTRY STRUCTURES ---- */
+ #define VHDX_LOG_MIN_SIZE (1 * MiB)
+ #define VHDX_LOG_SECTOR_SIZE (4 * KiB)
++/* the most sectors of the BAT that one log entry of ours has */
++#define VHDX_LOG_BAT_SECTORS 64
+ #define VHDX_LOG_HDR_SIZE 64
+ #define VHDX_LOG_SIGNATURE 0x65676f6c
+ typedef struct QEMU_PACKED VHDXLogEntryHeader {
+@@ -240,6 +244,8 @@
+ #define VHDX_BAT_STATE_BIT_MASK 0x07
+ #define VHDX_BAT_FILE_OFF_MASK  0xFFFFFFFFFFF00000ULL /* upper 44 bits */
+ typedef uint64_t VHDXBatEntry;
++#define VHDX_BAT_ENTRIES_PER_SECTOR (VHDX_LOG_SECTOR_SIZE / sizeof(VHDXBatEntry))
++#define VHDX_BAT_SECTORS(s) DIV_ROUND_UP((s)->bat_entries, VHDX_BAT_ENTRIES_PER_SECTOR)
+ 
+ /* ---- METADATA REGION STRUCTURES ---- */
+ 
+@@ -344,7 +350,17 @@
+     VHDXLogEntryHeader *hdr;
+     void *desc_buffer;
+     uint64_t sequence;
+-    uint32_t tail;
++
++    /* for writing, see vhdx_log_commit() */
++    CoMutex lock;           /* taken before BDRVVHDXState.lock */
++    bool active;            /* the headers have 'guid' */
++    bool has_guid;
++    MSGUID guid;            /* of all entries that are written now */
++    uint32_t next;          /* where the next entry goes, from log.offset */
++    void *entry;
++    void *images;           /* sectors of the BAT that are being written */
++    uint32_t image_sectors[VHDX_LOG_BAT_SECTORS];
++    uint32_t nb_images;
+ } VHDXLogEntries;
+ 
+ typedef struct VHDXRegionEntry {
+@@ -383,6 +399,9 @@
+     uint32_t bat_entries;
+     VHDXBatEntry *bat;
+     uint64_t bat_offset;
++    unsigned long *bat_dirty;   /* sectors of 4 KB that are not in the log */
++    bool bat_changed;           /* there are some */
++    QEMUTimer *bat_timer;       /* pending while there are some */
+ 
+     bool first_visible_write;
+     MSGUID session_guid;
+@@ -394,7 +413,7 @@
+ 
+     Error *migration_blocker;
+ 
+-    bool log_replayed_on_open;
++    bool log_replayed_on_open;  /* read-only: in memory, not in the file */
+ 
+     QLIST_HEAD(, VHDXRegionEntry) regions;
+ } BDRVVHDXState;
+@@ -416,9 +435,24 @@
+                Error **errp);
+ 
+ int coroutine_fn GRAPH_RDLOCK
+-vhdx_log_write_and_flush(BlockDriverState *bs, BDRVVHDXState *s,
+-                         void *data, uint32_t length, uint64_t offset);
++vhdx_log_commit(BlockDriverState *bs, BDRVVHDXState *s);
+ 
++void GRAPH_RDLOCK vhdx_log_close(BlockDriverState *bs, BDRVVHDXState *s);
++
++/* The longest time that a change of the BAT waits for a flush of the guest */
++#define VHDX_BAT_CHANGED_MS 1000
++
++/* 'bat_idx' was changed in memory. */
++static inline void vhdx_mark_bat_dirty(BDRVVHDXState *s, uint64_t bat_idx)
++{
++    set_bit(bat_idx / VHDX_BAT_ENTRIES_PER_SECTOR, s->bat_dirty);
++    if (!s->bat_changed) {
++        s->bat_changed = true;
++        timer_mod(s->bat_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
++                                VHDX_BAT_CHANGED_MS);
++    }
++}
++
+ static inline void leguid_to_cpus(MSGUID *guid)
+ {
+     guid->data1 = le32_to_cpu(guid->data1);

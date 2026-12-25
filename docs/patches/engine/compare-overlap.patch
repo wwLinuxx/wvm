@@ -1,0 +1,349 @@
+--- a/src/engine/Sources/CEngine/emit_ext.c
++++ b/src/engine/Sources/CEngine/emit_ext.c
+@@ -2283,8 +2283,8 @@
+             return;
+         case 8:
+             RRR(eq, T0, n, s);
++            RRR(eq, T1, s, s); // before d is written: d may be s
+             RRR(eq, d, n, n);
+-            RRR(eq, T1, s, s);
+             VANDQ(d, d, T1);
+             RR(0x6E205800u, d, d);
+             VORRQ(d, d, T0);
+@@ -2295,8 +2295,8 @@
+         case 12:
+             RRR(eq, T0, n, s);
+             RR(0x6E205800u, T0, T0);
+-            RRR(eq, d, n, n);
+             RRR(eq, T1, s, s);
++            RRR(eq, d, n, n);
+             VANDQ(d, d, T1);
+             VANDQ(d, d, T0);
+             return;
+--- a/src/engine/Tests/run-all.sh
++++ b/src/engine/Tests/run-all.sh
+@@ -112,6 +112,7 @@
+ check_same corpus-Os t_corpus_Os
+ check_same corpus-ssse3 t_corpus_ssse3
+ check_same fuzz fuzz
++check_same vex vex
+ ENGINE_FAST_FLAGS=1 check_same fuzz-fast-flags fuzz
+ zsh "$here/diff-i386.sh" 4 | tail -1 | grep -q 'differences: 0$' && echo "pass test-i386" || { echo "FAIL test-i386"; fail=1; }
+ 
+--- a/src/engine/Tests/x86/build-images.sh
++++ b/src/engine/Tests/x86/build-images.sh
+@@ -109,3 +109,9 @@
+ clang -target x86_64-apple-macos10.9 -c "$here/fuzz_support.s" -o "$out/fuzz_support.o"
+ clang "${flags[@]}" -c "$here/fuzz_driver.c" -o "$out/fuzz_driver.o"
+ link fuzz "$out/fuzz_driver.o" "$out/fuzz_forms.o" "$out/fuzz_support.o" "$out/flatlibc.o"
++
++# AVX, AVX2, FMA, F16C and BMI, each with every overlap of its registers.
++python3 "$here/gen_vex.py" "$out/vex_forms.s"
++clang -target x86_64-apple-macos10.9 -c "$out/vex_forms.s" -o "$out/vex_forms.o"
++clang "${flags[@]}" -c "$here/vex_driver.c" -o "$out/vex_driver.o"
++link vex "$out/vex_driver.o" "$out/vex_forms.o" "$out/flatlibc.o"
+--- a/src/engine/Tests/x86/gen_vex.py
++++ b/src/engine/Tests/x86/gen_vex.py
+@@ -0,0 +1,200 @@
++#!/usr/bin/env python3
++"""Generates vex_forms.s: one function per form of the AVX, AVX2, FMA, F16C and BMI instructions, for vex_driver.c.
++Every instruction comes with separate registers, with the destination equal to each source, and with a memory operand:
++a translation that writes the destination before it has read a source is right in the first form and wrong in the others."""
++import sys
++
++forms = []  # (name, body)
++V3 = [(0, 1, 2), (2, 1, 2), (1, 1, 2), (0, 1, 1), (1, 1, 1), (8, 9, 10), (10, 9, 10), (9, 9, 10), (3, 12, 3)]  # d, n, s
++V2 = [(0, 1), (1, 1), (9, 10), (10, 10), (3, 12)]
++V4 = [(0, 1, 2, 3), (1, 1, 2, 3), (2, 1, 2, 3), (3, 1, 2, 3), (0, 1, 1, 3), (0, 1, 2, 2), (0, 1, 2, 1), (1, 1, 1, 1), (2, 1, 2, 2),
++      (1, 1, 2, 1), (3, 1, 3, 3), (8, 9, 10, 11), (11, 9, 10, 11), (10, 9, 10, 11), (9, 9, 10, 11)]
++MEM = "32(%r15)"
++W = {"x": 16, "y": 32}
++
++
++def add(body):
++    forms.append((body, body))
++
++
++def three(ops, widths="xy", imms=(None,), src="same", mem=True):
++    for op in ops.split():
++        for w in widths:
++            for imm in imms:
++                i = "" if imm is None else f"${imm},"
++                for d, n, s in V3:
++                    add(f"{op} {i}%{w if src == 'same' else 'x'}mm{s},%{w}mm{n},%{w}mm{d}")
++                if mem:
++                    add(f"{op} {i}{MEM},%{w}mm1,%{w}mm0")
++                    add(f"{op} {i}{MEM},%{w}mm9,%{w}mm9")
++
++
++def two(ops, widths="xy", imms=(None,), src="same", mem=True, dst="same"):
++    for op in ops.split():
++        for w in widths:
++            for imm in imms:
++                i = "" if imm is None else f"${imm},"
++                for d, s in V2:
++                    add(f"{op} {i}%{w if src == 'same' else 'x'}mm{s},%{w if dst == 'same' else 'x'}mm{d}")
++                if mem:
++                    add(f"{op} {i}{MEM},%{w if dst == 'same' else 'x'}mm0")
++
++
++for t in ("ps", "pd", "ss", "sd"):
++    w = "xy" if t[0] == "p" else "x"
++    three(" ".join(f"v{o}{t}" for o in "add sub mul div min max".split()), w)
++    three(f"vcmp{t}", w, range(32))
++    if t[0] == "p":
++        three(" ".join(f"v{o}{t}" for o in "and andn or xor hadd hsub addsub unpckl unpckh".split()), w)
++        two(f"vsqrt{t}", w)
++        two(f"vround{t}", w, (0, 1, 2, 3, 4, 8, 12))
++        three(f"vshuf{t}", w, (0, 1, 2, 5, 0x1B, 0x4E, 0x93, 0xE4, 0xFF))
++        three(f"vblend{t}", w, (0, 1, 2, 3, 5, 6, 9, 10, 15) + ((0x5A, 0xF0, 0xFF) if t == "ps" else ()))
++        two(f"vpermil{t}", w, (0, 1, 2, 3, 5, 10, 15) + ((0x1B, 0x4E, 0xE4, 0xFF) if t == "ps" else ()))
++        three(f"vpermil{t}", w)
++    else:
++        three(f"vsqrt{t}", w)
++        three(f"vround{t}", w, (0, 1, 2, 3, 4))
++for f in ("fmadd", "fmsub", "fnmadd", "fnmsub", "fmaddsub", "fmsubadd"):
++    for o in ("132", "213", "231"):
++        three(f"v{f}{o}ps v{f}{o}pd")
++        if f in ("fmadd", "fmsub", "fnmadd", "fnmsub"):
++            three(f"v{f}{o}ss v{f}{o}sd", "x")
++three("vdpps", "xy", (0xFF, 0x7F, 0x31, 0xF1, 0x5A, 0x0F, 0xF0))
++three("vdppd", "x", (0x33, 0x31, 0x13, 0x21))
++three("vinsertps", "x", (0, 0x10, 0x4E, 0x9A, 0xF3), mem=False)
++
++three("vpaddb vpaddw vpaddd vpaddq vpsubb vpsubw vpsubd vpsubq vpaddsb vpaddsw vpaddusb vpaddusw vpsubsb vpsubsw vpsubusb vpsubusw "
++      "vpmullw vpmulld vpmulhw vpmulhuw vpmulhrsw vpmuludq vpmuldq vpmaddwd vpmaddubsw vpavgb vpavgw vpsadbw "
++      "vpminsb vpminsw vpminsd vpminub vpminuw vpminud vpmaxsb vpmaxsw vpmaxsd vpmaxub vpmaxuw vpmaxud "
++      "vpsignb vpsignw vpsignd vpcmpeqb vpcmpeqw vpcmpeqd vpcmpeqq vpcmpgtb vpcmpgtw vpcmpgtd vpcmpgtq vpshufb "
++      "vpunpcklbw vpunpcklwd vpunpckldq vpunpcklqdq vpunpckhbw vpunpckhwd vpunpckhdq vpunpckhqdq "
++      "vpacksswb vpackssdw vpackuswb vpackusdw vphaddw vphaddd vphaddsw vphsubw vphsubd vphsubsw "
++      "vpand vpandn vpor vpxor vpsllvd vpsrlvd vpsravd")
++for op in ("vpsllvq", "vpsrlvq"):  # counts from 0 to 127: Rosetta only looks at the low half of a count, the SDM at all of it
++    for w in "xy":
++        for d, n, s in V3:
++            add([f"vpsrlq $57,%{w}mm{s},%{w}mm{s}", f"{op} %{w}mm{s},%{w}mm{n},%{w}mm{d}"])
++        add([f"vpsrlq $57,%{w}mm2,%{w}mm2", f"vmovdqu %{w}mm2,{MEM}", f"{op} {MEM},%{w}mm1,%{w}mm0"])
++three("vpermd vpermps", "y")
++three("vpsllw vpslld vpsllq vpsrlw vpsrld vpsrlq vpsraw vpsrad", "xy", src="xmm")
++two("vpsllw vpslld vpsllq vpsrlw vpsrld vpsrlq vpsraw vpsrad", "xy", (0, 1, 7, 15, 16, 31, 32, 63, 64, 255), mem=False)
++two("vpslldq vpsrldq", "xy", (0, 1, 4, 8, 15, 16, 200), mem=False)
++two("vpabsb vpabsw vpabsd vmovshdup vmovsldup vmovddup")
++two("vpshufd vpshufhw vpshuflw", "xy", (0, 0x1B, 0x4E, 0x93, 0xB1, 0xE4, 0xFF))
++three("vpalignr", "xy", (0, 1, 4, 8, 15, 16, 20, 32))
++three("vpblendw", "xy", (0, 1, 0x55, 0xAA, 0xF0, 0xCC, 0xFF))
++three("vpblendd", "xy", (0, 1, 5, 10, 0xF0, 0x3C, 0xFF))
++three("vmpsadbw", "xy", (0, 1, 2, 5, 0x3F))
++three("vperm2f128 vperm2i128", "y", (0, 1, 2, 3, 0x12, 0x13, 0x20, 0x21, 0x30, 0x31, 0x08, 0x80, 0x28, 0x83, 0x88))
++two("vpermq vpermpd", "y", (0, 0x1B, 0x4E, 0x93, 0xB1, 0xD8, 0xE4, 0xFF))
++three("vinsertf128 vinserti128", "y", (0, 1), src="xmm")
++two("vextractf128 vextracti128", "y", (0, 1), mem=False, dst="xmm")
++two("vpmovzxbw vpmovzxbd vpmovzxbq vpmovzxwd vpmovzxwq vpmovzxdq vpmovsxbw vpmovsxbd vpmovsxbq vpmovsxwd vpmovsxwq vpmovsxdq", src="xmm")
++two("vpbroadcastb vpbroadcastw vpbroadcastd vpbroadcastq vbroadcastss", src="xmm")
++two("vbroadcastsd", "y", src="xmm")
++for op in ("vblendvps", "vblendvpd", "vpblendvb"):
++    for w in "xy":
++        for d, n, s, k in V4:
++            add(f"{op} %{w}mm{k},%{w}mm{s},%{w}mm{n},%{w}mm{d}")
++        add(f"{op} %{w}mm3,{MEM},%{w}mm1,%{w}mm0")
++        add(f"{op} %{w}mm1,{MEM},%{w}mm1,%{w}mm1")
++
++# Conversions
++two("vcvtdq2ps vcvtps2dq vcvttps2dq")
++two("vcvtdq2pd vcvtps2pd vcvtph2ps", src="xmm")
++for w, x in (("x", "x"), ("y", "y")):
++    for d, s in V2:
++        for op in ("vcvtpd2ps", "vcvtpd2dq", "vcvttpd2dq"):
++            add(f"{op}{w} %{w}mm{s},%xmm{d}")
++        for i in range(5):
++            add(f"vcvtps2ph ${i},%{w}mm{s},%xmm{d}")
++three("vcvtss2sd vcvtsd2ss", "x")
++for t in ("ss", "sd"):
++    for r in ("%eax", "%rax"):
++        s = "q" if r[1] == "r" else "l"
++        for d, n in V2:
++            add(f"vcvtsi2{t}{s} {r},%xmm{n},%xmm{d}")
++        add(f"vcvt{t}2si %xmm1,{r}")
++        add(f"vcvtt{t}2si %xmm1,{r}")
++    for c in ("vcomi", "vucomi"):
++        add([f"{c}{t} %xmm2,%xmm1", "pushfq", "popq %rbx", "andl $0x45,%ebx"])
++for w in "xy":
++    for c in ("vptest", "vtestps", "vtestpd"):
++        add([f"{c} %{w}mm2,%{w}mm1", "pushfq", "popq %rbx", "andl $0x41,%ebx"])
++        add([f"{c} %{w}mm1,%{w}mm1", "pushfq", "popq %rbx", "andl $0x41,%ebx"])
++    for c in ("vpmovmskb", "vmovmskps", "vmovmskpd"):
++        add(f"{c} %{w}mm1,%eax")
++
++# Moves
++three("vmovhlps vmovlhps vmovss vmovsd", "x", mem=False)
++for op in ("vmovhps", "vmovlps", "vmovhpd", "vmovlpd"):
++    add(f"{op} {MEM},%xmm1,%xmm0")
++    add(f"{op} {MEM},%xmm1,%xmm1")
++    add(f"{op} %xmm1,{MEM}")
++for op in ("vmovups", "vmovupd", "vmovdqu", "vmovaps", "vmovdqa"):
++    for w in "xy":
++        for d, s in V2:
++            add(f"{op} %{w}mm{s},%{w}mm{d}")
++        add(f"{op} %{w}mm1,{MEM}")
++        add(f"{op} {MEM},%{w}mm0")
++for op in ("vmaskmovps", "vmaskmovpd", "vpmaskmovd", "vpmaskmovq"):
++    for w in "xy":
++        for d, k in V2:
++            add(f"{op} {MEM},%{w}mm{k},%{w}mm{d}")
++            add(f"{op} %{w}mm{d},%{w}mm{k},{MEM}")
++for sz, n in (("b", 16), ("w", 8), ("d", 4), ("q", 2)):
++    for i in range(n):
++        r = "%rax" if sz == "q" else "%eax"
++        add(f"vpextr{sz} ${i},%xmm1,{r}")
++        add(f"vpinsr{sz} ${i},{r},%xmm1,%xmm0")
++        add(f"vpinsr{sz} ${i},{r},%xmm1,%xmm1")
++for a in ("vmovd %eax,%xmm0", "vmovq %rax,%xmm0", "vmovd %xmm1,%eax", "vmovq %xmm1,%rax", "vmovq %xmm1,%xmm0", "vmovq %xmm1,%xmm1", "vzeroupper", "vzeroall",
++          f"vmovss {MEM},%xmm0", f"vmovsd {MEM},%xmm0", f"vmovq {MEM},%xmm0", f"vbroadcastf128 {MEM},%ymm0", f"vbroadcasti128 {MEM},%ymm0",
++          f"vlddqu {MEM},%ymm0", "vphminposuw %xmm1,%xmm0", "vphminposuw %xmm1,%xmm1"):
++    add(a)
++three("vaesenc vaesenclast vaesdec vaesdeclast", "x")
++two("vaesimc", "x")
++two("vaeskeygenassist", "x", (0, 1, 0x36))
++three("vpclmulqdq", "x", (0, 1, 0x10, 0x11))
++
++# Gathers: the index register is masked to the buffer first; mask, index and destination have to differ.
++for op, iw in (("vpgatherdd", "s"), ("vgatherdps", "s"), ("vpgatherdq", "x"), ("vgatherdpd", "x"), ("vpgatherqq", "s"), ("vgatherqpd", "s")):
++    for w in "xy":
++        i = w if iw == "s" else "x"
++        add([f"vpand {288 if 'gatherq' in op else 256}(%r15),%{i}mm2,%{i}mm2", f"{op} %{w}mm3,(%r15,%{i}mm2,4),%{w}mm0"])
++
++# BMI
++for s, regs in (("q", ("%rax", "%rbx", "%rcx")), ("l", ("%eax", "%ebx", "%ecx"))):
++    a, b, c = regs
++    for d in regs:
++        for op, m in (("andn", 0x8C1), ("bextr", 0x841), ("bzhi", 0x8C1), ("pdep", 0), ("pext", 0), ("shlx", 0), ("shrx", 0), ("sarx", 0)):
++            for x, y in ((b, c), (c, b), (b, b)):
++                add([f"{op}{s} {x},{y},{d}", "pushfq", f"popq %rsi", f"andl ${m},%esi"])
++        for op in ("blsi", "blsr", "blsmsk"):
++            add([f"{op}{s} {b},{d}", "pushfq", "popq %rsi", "andl $0x8C1,%esi"])
++        for op in ("tzcnt", "lzcnt"):
++            add([f"{op}{s} {b},{d}", "pushfq", "popq %rsi", "andl $0x41,%esi"])
++        add(f"rorx{s} $7,{b},{d}")
++    for lo, hi in ((a, b), (b, a), (b, c), (c, b)):
++        add([f"mov{s} {c},{'%rdx' if s == 'q' else '%edx'}", f"mulx{s} {a},{lo},{hi}"])
++
++out = [".text", ".p2align 4"]
++for i, (name, body) in enumerate(forms):
++    out.append(f"vf{i}:")
++    out += ["  " + l for l in (body if isinstance(body, list) else [body])] + ["  retq"]
++out += [".globl _vex_call", ".p2align 4", "_vex_call:",  # (form, state): ymm0-15 at 0, rax rbx rcx at 512, buffer at 1024
++        "  pushq %rbx", "  pushq %rbp", "  pushq %r12", "  pushq %r15", "  movq %rsi,%rbp", "  movq %rdi,%r12", "  leaq 1024(%rsi),%r15"]
++out += [f"  vmovups {32 * i}(%rbp),%ymm{i}" for i in range(16)]
++out += ["  movq 512(%rbp),%rax", "  movq 520(%rbp),%rbx", "  movq 528(%rbp),%rcx", "  xorl %esi,%esi", "  callq *%r12"]
++out += [f"  vmovups %ymm{i},{32 * i}(%rbp)" for i in range(16)]
++out += ["  movq %rax,512(%rbp)", "  movq %rbx,520(%rbp)", "  movq %rcx,528(%rbp)", "  movq %rsi,536(%rbp)", "  vzeroupper",
++        "  popq %r15", "  popq %r12", "  popq %rbp", "  popq %rbx", "  retq", ".cstring"]
++for i, (name, _) in enumerate(forms):
++    out.append(f'vn{i}: .asciz "{name if isinstance(name, str) else "; ".join(name)}"')
++out += [".data", ".p2align 3", ".globl _vex_table", "_vex_table:"]
++for i in range(len(forms)):
++    out.append(f"  .quad vf{i}, vn{i}")
++out.append("  .quad 0, 0")
++open(sys.argv[1], "w").write("\n".join(out) + "\n")
++print(len(forms), "forms")
+--- a/src/engine/Tests/x86/vex_driver.c
++++ b/src/engine/Tests/x86/vex_driver.c
+@@ -0,0 +1,88 @@
++// Runs every form of gen_vex.py with the same deterministic inputs and prints a hash of all registers and the buffer for each.
++// The transcripts of the engine and of Rosetta have to be equal. `flat_main(form + 1, 1)` prints each round of one form.
++#include "flatlibc.h"
++
++typedef struct {
++    uint32_t y[16][8];
++    uint64_t r[4];
++    uint8_t pad[1024 - 512 - 32];
++    uint32_t buf[128];
++} State;
++typedef struct {
++    const void *entry;
++    const char *name;
++} Form;
++extern const Form vex_table[];
++extern void vex_call(const void *form, State *st);
++static State st __attribute__((aligned(64)));
++static uint64_t rng;
++
++static uint64_t rnd(void) {
++    rng ^= rng << 13;
++    rng ^= rng >> 7;
++    return rng ^= rng << 17;
++}
++static uint32_t value(int kind) {
++    // No signalling NaNs and one quiet NaN: which of two payloads survives is not what this test is about.
++    static const uint32_t f[] = {0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0xffc00000, 0x40000000, 0x3f000000, 0x4f000000};
++    uint64_t v = rnd();
++    if (kind == 0)
++        return (uint32_t)v;
++    if (kind == 1 && (v & 3) == 0)
++        return f[(v >> 8) % (sizeof f / sizeof f[0])];
++    if (kind == 1)
++        return ((uint32_t)(v >> 32) & 0x807fffff) | (uint32_t)(112 + (v >> 16) % 32) << 23;
++    return (v & 7) ? (uint32_t)(v >> 32) & 0x1f001f1f : 0;
++}
++static void fill(uint32_t *p, int words, int kind) {
++    static const uint32_t d[] = {0, 0x80000000, 0x3ff00000, 0xbff00000, 0x7ff00000, 0xfff00000, 0xfff80000, 0x40000000};
++    for (int i = 0; i < words; i += 2) {
++        if (kind < 3) {
++            p[i] = value(kind);
++            p[i + 1] = value(kind);
++            continue;
++        }
++        uint64_t v = rnd();
++        bool special = (v & 3) == 0;
++        p[i] = special ? 0 : (uint32_t)rnd();
++        p[i + 1] = special ? d[(v >> 8) & 7] : ((uint32_t)(v >> 32) & 0x800fffff) | (uint32_t)(1008 + (v >> 16) % 32) << 20;
++    }
++}
++
++int flat_main(unsigned long a0, unsigned long a1) {
++    int count = 0;
++    for (const Form *f = vex_table; f->entry; f++, count++) {
++        if (a0 && a0 != (unsigned long)count + 1)
++            continue;
++        uint64_t h = 0xcbf29ce484222325;
++        for (int round = 0; round < 48; round++) {
++            rng = 0x9E3779B97F4A7C15ull * (round + 1);
++            int kind = round & 3;
++            fill(&st.y[0][0], 16 * 8, kind);
++            fill(st.buf, 128, kind);
++            if (round % 6 == 5) // equal sources, for the comparisons
++                memcpy(st.y[2], st.y[1], 32), memcpy(st.y[10], st.y[9], 32);
++            for (int i = 0; i < 16; i++)
++                st.buf[64 + i] = i < 8 || !(i & 1) ? 63 : 0; // the index masks of the gathers, for 32-bit and 64-bit indices
++            for (int i = 0; i < 3; i++)
++                st.r[i] = (round & 1) ? rnd() : rnd() & 0x3f;
++            st.r[3] = 0;
++            vex_call(f->entry, &st);
++            const uint32_t *w = (const uint32_t *)&st;
++            for (unsigned i = 0; i < sizeof st / 4; i++)
++                h = (h ^ w[i]) * 0x100000001b3;
++            if (a0 && a1) {
++                printf("round %d ", round);
++                for (int r = 0; r < 4; r++) {
++                    printf(" y%d", r);
++                    for (int i = 0; i < 8; i++)
++                        printf(" %08x", st.y[r][i]);
++                }
++                printf(" r %lx %lx %lx %lx\n", st.r[0], st.r[1], st.r[2], st.r[3]);
++            }
++        }
++        printf("%d %016lx %s\n", count + 1, h, f->name);
++    }
++    printf("%d forms\n", count);
++    return 0;
++}
+--- a/tools/test-engine.sh
++++ b/tools/test-engine.sh
+@@ -20,7 +20,7 @@
+     local a=$(arch -x86_64 "$img/flatrun" "$img/$1" 2>&1 | grep -v '^time') b=$("$run" "$img/$1" 2>&1 | grep -v '^time')
+     if [[ -n $a && $a == $b ]]; then echo "pass  $1, same as Rosetta"; else echo "FAIL  $1"; fi > "$log/$1"
+   }
+-  images=(t_sanity t_smc t_rep t_x87 t_x87_loads t_rem t_corpus_O0 t_corpus_O2 t_corpus_ssse3 fuzz)
++  images=(t_sanity t_smc t_rep t_x87 t_x87_loads t_rem t_corpus_O0 t_corpus_O2 t_corpus_ssse3 fuzz vex)
+   for t in $images; do same $t & done; wait
+   # 32-bit systems get their x87 code from the translator instead of the monitor.
+   if [[ $(VAG_X87_MODE=fast "$run" "$img/t_rem" 2>&1) == $(arch -x86_64 "$img/flatrun" "$img/t_rem" 2>&1) ]]; then echo "pass  t_rem, translated"; else echo "FAIL  t_rem, translated"; fail=1; fi

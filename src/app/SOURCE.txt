@@ -1,0 +1,10 @@
+Source code of WVM
+
+WVM contains QEMU, which is under the GNU General Public License, version 2 (QEMU-COPYING in this folder). Whoever gives
+WVM.app to someone else also has to give them the source code that it was built from, or offer it for three years.
+
+./make.sh source writes that source code into one file, WindowsVirtualMachine-source.tar.xz.
+
+The libraries in runtime/lib and the program runtime/bin/swtpm are unchanged copies from Homebrew. Their licences are in this folder (libfdt has none in its
+package: it is BSD-2-Clause or GPL 2 or later, at your choice); their source code is
+at the addresses that https://formulae.brew.sh lists for each of them.

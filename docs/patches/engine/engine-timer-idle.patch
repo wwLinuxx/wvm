@@ -1,0 +1,182 @@
+diff --git a/Source/vendor/qemu/target/i386/cpu-system.c b/Source/vendor/qemu/target/i386/cpu-system.c
+index 8009475f..c1c21016 100644
+--- a/Source/vendor/qemu/target/i386/cpu-system.c
++++ b/Source/vendor/qemu/target/i386/cpu-system.c
+@@ -408,13 +408,25 @@ static bool x86_hv_stimer_try_post_sint_bql(X86CPU *cpu, int idx, uint64_t hv_no
+     address_space_read(&address_space_memory, slot_gpa,
+                        MEMTXATTRS_UNSPECIFIED, &cur_hdr, sizeof(cur_hdr));
+     if (cur_hdr.message_type != HV_MESSAGE_NONE) {
+-        if (!(cur_hdr.message_flags & HV_MESSAGE_FLAG_PENDING)) {
+-            cur_hdr.message_flags |= HV_MESSAGE_FLAG_PENDING;
+-            address_space_write(&address_space_memory, slot_gpa,
+-                                MEMTXATTRS_UNSPECIFIED, &cur_hdr,
+-                                sizeof(cur_hdr));
++        /*
++         * The guest frees the slot by clearing message_type, then looks at
++         * message_flags to decide whether to write EOM. Touch only the flags:
++         * writing the header back would resurrect a message the guest has just
++         * freed, and the slot, with every later timer message, would be stuck.
++         */
++        uint8_t flags = cur_hdr.message_flags | HV_MESSAGE_FLAG_PENDING;
++        address_space_write(&address_space_memory,
++                            slot_gpa + offsetof(struct hyperv_message_header,
++                                                message_flags),
++                            MEMTXATTRS_UNSPECIFIED, &flags, sizeof(flags));
++        smp_mb();
++        address_space_read(&address_space_memory, slot_gpa,
++                           MEMTXATTRS_UNSPECIFIED, &cur_hdr.message_type,
++                           sizeof(cur_hdr.message_type));
++        if (cur_hdr.message_type != HV_MESSAGE_NONE) {
++            return false; /* the guest will see the flag and write EOM */
+         }
+-        return false;
++        /* Freed before it could see the flag: no EOM will come, post now. */
+     }
+ 
+     struct {
+@@ -429,8 +441,16 @@ static bool x86_hv_stimer_try_post_sint_bql(X86CPU *cpu, int idx, uint64_t hv_no
+     msg.timer_index = (uint32_t)idx;
+     msg.expiration_time = env->msr_hv_stimer_count[idx];
+     msg.delivery_time = hv_now_ns / 100ULL;
++    /* The type makes the slot valid, so it goes last. */
++    address_space_write(&address_space_memory,
++                        slot_gpa + sizeof(msg.hdr.message_type),
++                        MEMTXATTRS_UNSPECIFIED,
++                        (uint8_t *)&msg + sizeof(msg.hdr.message_type),
++                        sizeof(msg) - sizeof(msg.hdr.message_type));
++    smp_wmb();
+     address_space_write(&address_space_memory, slot_gpa,
+-                        MEMTXATTRS_UNSPECIFIED, &msg, sizeof(msg));
++                        MEMTXATTRS_UNSPECIFIED, &msg.hdr.message_type,
++                        sizeof(msg.hdr.message_type));
+     if (vec >= 16 && cpu->apic_state) {
+         apic_hvdbt_inject_edge_irq(cpu->apic_state, vec);
+     }
+@@ -558,6 +578,33 @@ static void x86_hv_stimer_arm_bql(X86CPU *cpu, int idx)
+     }
+ }
+ 
++/*
++ * Called for a vCPU that has been idle for a while: post what is still waiting
++ * for a slot and re-arm an enabled timer that nothing is counting down for.
++ * Returns a mask of the timers that needed it (bits 0-3 re-armed, 4-7 posted).
++ */
++unsigned x86_hv_stimer_recheck_bql(X86CPU *cpu)
++{
++    CPUX86State *env = &cpu->env;
++    unsigned fixed = 0;
++
++    for (int i = 0; i < HV_STIMER_COUNT; i++) {
++        X86HvStimer *st = &cpu->hv_stimers[i];
++        if (st->msg_pending) {
++            if (x86_hv_stimer_try_post_sint_bql(cpu, i, x86_hv_ref_now_ns())) {
++                st->msg_pending = false;
++                fixed |= 0x10u << i;
++            }
++        } else if ((env->msr_hv_stimer_config[i] & HV_STIMER_CFG_ENABLE) &&
++                   env->msr_hv_stimer_count[i] &&
++                   !(st->qtimer && timer_pending(st->qtimer))) {
++            x86_hv_stimer_arm_bql(cpu, i);
++            fixed |= 1u << i;
++        }
++    }
++    return fixed;
++}
++
+ void x86_hv_synic_reset(X86CPU *cpu)
+ {
+     CPUX86State *env = &cpu->env;
+@@ -718,6 +765,14 @@ bool x86_hv_synic_msr_write_bql(X86CPU *cpu, uint32_t msr, uint64_t val)
+             return false;
+         }
+         env->msr_hv_synic_sint[msr - HV_X64_MSR_SINT0] = val;
++        if (!(val & HV_SINT_MASKED)) {
++            for (int i = 0; i < HV_STIMER_COUNT; i++) {
++                if (cpu->hv_stimers[i].msg_pending &&
++                    x86_hv_stimer_try_post_sint_bql(cpu, i, x86_hv_ref_now_ns())) {
++                    cpu->hv_stimers[i].msg_pending = false;
++                }
++            }
++        }
+         return true;
+     case HV_X64_MSR_STIMER0_CONFIG:
+     case HV_X64_MSR_STIMER1_CONFIG:
+diff --git a/Source/vendor/qemu/target/i386/cpu.h b/Source/vendor/qemu/target/i386/cpu.h
+index 39c367f3..33d65e62 100644
+--- a/Source/vendor/qemu/target/i386/cpu.h
++++ b/Source/vendor/qemu/target/i386/cpu.h
+@@ -2555,6 +2555,7 @@ struct ArchCPU {
+ 
+ #ifndef CONFIG_USER_ONLY
+ void x86_hv_synic_reset(X86CPU *cpu);
++unsigned x86_hv_stimer_recheck_bql(X86CPU *cpu);
+ void x86_hv_synic_unrealize(X86CPU *cpu);
+ bool x86_hv_synic_msr_read_bql(X86CPU *cpu, uint32_t msr, uint64_t *val_out);
+ bool x86_hv_synic_msr_write_bql(X86CPU *cpu, uint32_t msr, uint64_t val);
+diff --git a/Source/vendor/qemu/target/i386/tcg/system/hvdbt.c b/Source/vendor/qemu/target/i386/tcg/system/hvdbt.c
+index 157ce5c0..7a939bf4 100644
+--- a/Source/vendor/qemu/target/i386/tcg/system/hvdbt.c
++++ b/Source/vendor/qemu/target/i386/tcg/system/hvdbt.c
+@@ -1333,6 +1333,33 @@ static bool hvdbt_try_wake_hlt(HvCpu *cpu)
+     return was_sleeping;
+ }
+ 
++/*
++ * No idle vCPU sleeps longer than this without looking again. A wakeup lost
++ * between threads would otherwise park it, and with it the guest, for good.
++ */
++#define HVDBT_IDLE_CAP_NS 100000000ULL
++
++static void hvdbt_idle_recheck(CPUState *cs)
++{
++    X86CPU *x86 = X86_CPU(cs);
++    static unsigned reports;
++
++    bql_lock();
++    hvdbt_sync_eoi_to_apic(cs);
++    bool had_irq = cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL);
++    unsigned timers = x86_hv_stimer_recheck_bql(x86);
++    if (!had_irq && x86->apic_state) {
++        apic_poll_irq(x86->apic_state);
++    }
++    bool found = !had_irq && !timers && cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
++    bql_unlock();
++    if ((timers || found) && reports < 200) {
++        reports++;
++        warn_report("hvdbt: idle vCPU %d had lost %s (timers 0x%x), recovered",
++                    cs->cpu_index, timers ? "a timer" : "an interrupt", timers);
++    }
++}
++
+ /* Lockless per-vCPU HC_HLT sleep (ZERO BQL, ZERO TLB flush, ZERO SIMD save/restore).
+  * Bracketed by cpu_exec_end/cpu_exec_start so QEMU exclusive sections proceed without
+  * waking sleeping vCPUs, and never holds hlt_lock across cpu_exec_{end,start}. */
+@@ -1368,6 +1395,11 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
+     __atomic_store_n(&cpu->hlt_sleeping, true, __ATOMIC_SEQ_CST);
+ 
+     bool need_boundary = hvdbt_need_boundary_exit(cs);
++    bool capped = false;
++    if (deadline_ns == 0 || deadline_ns > HVDBT_IDLE_CAP_NS) {
++        deadline_ns = HVDBT_IDLE_CAP_NS;
++        capped = true;
++    }
+     bool should_wake = need_boundary ||
+                        cpu->hlt_woken ||
+                        cpu_test_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_POLL) ||
+@@ -1399,11 +1431,16 @@ static bool hvdbt_wait(void *opaque, uint64_t deadline_ns)
+     if (cpu->fast_in_engine) {
+         __atomic_store_n(cpu->fast_in_engine, 1u, __ATOMIC_SEQ_CST);
+     }
++    capped = capped && !should_wake && !cpu->hlt_woken;
+     cpu->hlt_woken = false;
+     qemu_mutex_unlock(&cpu->hlt_lock);
+ 
+     cpu_exec_start(cs);
+ 
++    if (capped && !need_boundary && !hvdbt_need_boundary_exit(cs)) {
++        hvdbt_idle_recheck(cs);
++    }
++
+     hvdbt_qos_sample(cpu, false, true);
+ 
+     if (need_boundary || hvdbt_need_boundary_exit(cs)) {

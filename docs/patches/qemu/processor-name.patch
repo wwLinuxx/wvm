@@ -1,0 +1,33 @@
+--- a/target/i386/tcg/system/hvdbt.c
++++ b/target/i386/tcg/system/hvdbt.c
+@@ -853,9 +853,6 @@
+     return false;
+ }
+ 
+-/* Alder Lake-S, family 6 model 0x97 stepping 2: CPUID.1 EAX = 0x00090672. */
+-#define HVDBT_ALDER_VERSION 0x00090672u
+-
+ static int hvdbt_qos_policy(void)
+ {
+     static int mode = -1; /* 0=steady(USER_INITIATED, default/off), 1=perf, 2=eco, 3=adaptive */
+@@ -1183,8 +1180,6 @@
+             if (out[0] < min_level) {
+                 out[0] = min_level;
+             }
+-        } else if (leaf == 1) {
+-            out[0] = HVDBT_ALDER_VERSION;
+         } else if (leaf == 6 && !custom_tsc && x86_host_freq_max_mhz() > 0) {
+             out[2] |= CPUID_6_ECX_APERF_MPERF;
+         } else if (leaf == 7 && subleaf == 0) {
+@@ -1195,10 +1190,7 @@
+                                       &out[0], &out[1], &out[2], &out[3]);
+         } else if (leaf == 0x16 && !custom_tsc) {
+             hvdbt_fill_cpuid16(out);
+-        } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
+-            static const char brand[48] = "12th Gen Intel(R) Core(TM) i9-12900K";
+-            memcpy(out, brand + (leaf - 0x80000002) * 16, 16);
+-        }
++        } /* the name and the model of the processor come from -cpu, as in 32-bit mode */
+     } else if (pg32) {
+         if (leaf == 0) {
+             if (out[0] < min_level) {

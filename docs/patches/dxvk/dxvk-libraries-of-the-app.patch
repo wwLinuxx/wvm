@@ -1,0 +1,24 @@
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -15,16 +15,12 @@
+       "winevulkan.dll",
+       "vulkan-1.dll",
+ #elif defined(__APPLE__)
+-      // macOS uses .dylib naming; libvulkan is the loader that fronts
+-      // MoltenVK, and libMoltenVK is the direct fallback if no loader
+-      // is installed.
+-      // QEMU is code-signed on macOS, so SIP ignores DYLD_LIBRARY_PATH.
+-      // Homebrew's Vulkan loader must therefore be addressed explicitly.
++      // libvulkan is the loader in front of MoltenVK. Both lie next to
++      // this library in the runtime of WVM. MoltenVK alone also exports
++      // vkGetInstanceProcAddr, so it works without the loader.
++      "@loader_path/libvulkan.1.dylib",
++      "@loader_path/libMoltenVK.dylib",
+       "/opt/homebrew/lib/libvulkan.1.dylib",
+-      "/opt/homebrew/lib/libvulkan.dylib",
+-      // Running against MoltenVK directly is a useful fallback when the
+-      // loader is absent, and it exports vkGetInstanceProcAddr as well.
+-      "/opt/homebrew/lib/libMoltenVK.dylib",
+ #else
+       "libvulkan.so",
+       "libvulkan.so.1",

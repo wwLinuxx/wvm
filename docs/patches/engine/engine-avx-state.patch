@@ -1,0 +1,106 @@
+diff --git a/Source/HybridHypervisor/Sources/CEngine/aot_cache.h b/Source/HybridHypervisor/Sources/CEngine/aot_cache.h
+index 60f789f0..4df64ee8 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/aot_cache.h
++++ b/Source/HybridHypervisor/Sources/CEngine/aot_cache.h
+@@ -22,7 +22,7 @@ extern "C" {
+ 
+ #define AOT_MAGIC_STR "HVDBTAOT"
+ #define AOT_FORMAT_VERSION 2U
+-#define AOT_EMITTER_EPOCH 38U
++#define AOT_EMITTER_EPOCH 140U
+ #define AOT_MAX_RELOCS_PER_BLOCK 512U
+ #define AOT_DEFAULT_MAX_BYTES (512ULL << 20) // 512 MiB default disk budget (covers full OS + heavy workloads)
+ #define AOT_NO_PATCH_WORD 0xFFFFU
+diff --git a/Source/HybridHypervisor/Sources/CEngine/emit_ext.c b/Source/HybridHypervisor/Sources/CEngine/emit_ext.c
+index 745d7283..84cee8c5 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/emit_ext.c
++++ b/Source/HybridHypervisor/Sources/CEngine/emit_ext.c
+@@ -5380,20 +5380,21 @@ void emit_ext(const Insn *in, int live) {
+                     add_reg(1, 0, 0, AD, CTX, AD, 0);
+                     for (int off = 0; off < 128; off += 32)
+                         VSTP128_I7(27, 27, AD, off);
+-                } else if (__builtin_popcount(hi_need) >= 3) {
++                } else {
++                    // The backing slots of YMM0..7 still hold what the last trap spilled. Once SAVE_ALL is
++                    // disarmed below, XSAVE and host exits read them as the architectural state: zero them too.
++                    bool all_hi = __builtin_popcount(hi_need) >= 3;
+                     tr_ad_page = ~0ULL;
+                     VEORQ(27, 27, 27);
+-                    movimm(AD, ymm_hi_off(8));
++                    movimm(AD, ymm_hi_off(0));
+                     add_reg(1, 0, 0, AD, CTX, AD, 0);
+-                    VSTP128_I7(27, 27, AD, 0);
+-                    VSTP128_I7(27, 27, AD, 32);
+-                    VSTP128_I7(27, 27, AD, 64);
+-                    VSTP128_I7(27, 27, AD, 96);
+-                    if (tr_opt_ymm_cache)
++                    for (int off = 0; off < (all_hi ? 256 : 128); off += 32)
++                        VSTP128_I7(27, 27, AD, off);
++                    if (!all_hi)
++                        for (int r = 8; r < 16; r++)
++                            ymm_zero_hi(r);
++                    else if (tr_opt_ymm_cache)
+                         ymm_zero_mask = 0xffffu;
+-                } else {
+-                    for (int r = 8; r < 16; r++)
+-                        ymm_zero_hi(r);
+                 }
+                 // Clear MON_FP_AVX_YMM & avx_active in EL0 immediately (reclaiming q16..q23 across exceptions).
+                 ldst(1, 4, S0, (Addr){.base = CTX, .imm = (i64)offsetof(EngineCtx, mon_fp_mode)});
+diff --git a/Source/HybridHypervisor/Sources/CEngine/translate.c b/Source/HybridHypervisor/Sources/CEngine/translate.c
+index 1874b16c..b62b14c5 100644
+--- a/Source/HybridHypervisor/Sources/CEngine/translate.c
++++ b/Source/HybridHypervisor/Sources/CEngine/translate.c
+@@ -1244,6 +1244,14 @@ static int shared_user_frame_key(u64 cr3, int cpl, u64 rip) {
+     return KEY_USER_FRAME | (tr_compat ? (1 << 27) : 0) | fp_bit | (int)pfn;
+ }
+ 
++// A 64-bit user-frame key names the physical page the code was found on. The guest can move the mapping (copy-on-write,
++// VirtualProtect, working set trims) between the walk that made the key and the walk that reads the bytes.
++static inline bool user_frame_key_stale(int key, bool have_frame, u64 frame) {
++    if ((key & KEY_USER_FRAME) != KEY_USER_FRAME || (walk_paging_flags & TR_WALK_LEGACY32))
++        return false;
++    return !have_frame || (frame >> 12) != (u64)(key & 0x03FFFFFF);
++}
++
+ static int block_key(int view, u64 cr3, int cpl, u64 rip) {
+     if (walk_paging_flags & TR_WALK_LEGACY32) {
+         int uframe = shared_user_frame_key(cr3, cpl, rip);
+@@ -2458,6 +2466,7 @@ static bool reuse_dead_block(u32 key, int cpl, u64 rip, TrResult *res) {
+     if (hb->compat != tr_compat) return reuse_rejected(TR_REUSE_COMPAT);
+     if (!fetch_walk(rip, &gpa)) return reuse_rejected(TR_REUSE_FETCH);
+     if ((gpa & ~0xfffULL) != hb->frame[0]) return reuse_rejected(TR_REUSE_FRAME);
++    if (user_frame_key_stale((int)key, true, gpa & ~0xfffULL)) return reuse_rejected(TR_REUSE_FRAME);
+     bool want_hot = false;
+     for (int fi = 0; fi < HB_MAX_FRAMES; fi++) {
+         if (hb->frame[fi] != ~0ULL && frame_allows_hot_smc(hb->frame[fi], cpl, tr_compat))
+@@ -6266,6 +6275,8 @@ bool tr_translate_try_prepare_unlocked(int view, uint64_t cr3, int cpl, bool com
+     u64 gpa0 = 0;
+     ps->have_gpa0 = fetch_walk(rip, &gpa0);
+     ps->frame0 = ps->have_gpa0 ? (gpa0 & ~0xfffULL) : ~0ULL;
++    if (user_frame_key_stale(key, ps->have_gpa0, ps->frame0))
++        return false; // the locked path decides
+     if (ps->have_gpa0 && frame_allows_hot_smc(ps->frame0, cpl, compat))
+         return false; // resolve directly in 1 lock via tr_translate_fast -> do_translate (0 par retries)
+     ps->frame1 = ~0ULL;
+@@ -6378,7 +6389,8 @@ bool tr_translate_fast(int view, uint64_t cr3, int cpl, bool compat, uint64_t ri
+     u64 gpa0 = 0;
+     ps->have_gpa0 = fetch_walk(rip, &gpa0);
+     ps->frame0 = ps->have_gpa0 ? (gpa0 & ~0xfffULL) : ~0ULL;
+-    if (ps->have_gpa0 && frame_allows_hot_smc(ps->frame0, cpl, compat)) {
++    if (user_frame_key_stale(key, ps->have_gpa0, ps->frame0) ||
++        (ps->have_gpa0 && frame_allows_hot_smc(ps->frame0, cpl, compat))) {
+         *out = do_translate(key, view, cr3, cpl, rip, single);
+         if (key_counts_shared(out->key, cpl) && !out->unprotected && !out->needs_flush)
+             stats.shared_blocks++;
+@@ -7340,6 +7352,10 @@ retry_rekey:
+     u64 gpa0 = 0, gpa1 = ~0ULL;
+     bool have_gpa0 = fetch_walk(rip, &gpa0);
+     res.frames[0] = have_gpa0 ? (gpa0 & ~0xfffULL) : ~0ULL;
++    if (user_frame_key_stale(key, have_gpa0, res.frames[0])) {
++        key = view; // private to this address space, whatever the page is by now
++        goto retry_rekey;
++    }
+     bool hot_smc = !single && have_gpa0 && frame_allows_hot_smc(res.frames[0], cpl, tr_compat);
+ 
+     // ---- Persistent AOT Cache Fast Path (single-page content hash lookup + ASLR relocation) ----
