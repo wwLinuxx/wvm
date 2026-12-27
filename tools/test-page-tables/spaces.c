@@ -43,8 +43,9 @@ static inline u64 rdtsc(void) { u32 a, d; __asm__ volatile("rdtsc" : "=a"(a), "=
 static void puts_(const char *s) { while (*s) outb(0xe9, *s++); }
 static void num(u64 v) { char b[24]; int n = 0; do b[n++] = '0' + v % 10; while (v /= 10); while (n) outb(0xe9, b[--n]); }
 static volatile u32 go, ready; static u8 table[256];
-// A read that may find the page gone: the handler steps over it.
-__asm__(".text\n.code64\npeek: mov (%rdi), %rax\n ret\npf: cmpq $peek, 8(%rsp)\n jne 1f\n add $8, %rsp\n addq $3, (%rsp)\n iretq\n1: mov (%rsp), %rdi\n mov 8(%rsp), %rsi\n mov %cr2, %rdx\n mov 32(%rsp), %rcx\n and $~15, %rsp\n call badpf\n");
+// A read that may find the page gone: the handler steps over it. From a call into a page that is gone it returns to the caller, with 0.
+__asm__(".text\n.code64\npeek: mov (%rdi), %rax\n ret\npf: cmpq $peek, 8(%rsp)\n jne 2f\n add $8, %rsp\n addq $3, (%rsp)\n iretq\n"
+"2: cmpl $0x80, 12(%rsp)\n jne 1f\n add $8, %rsp\n mov 24(%rsp), %rcx\n mov (%rcx), %rdx\n mov %rdx, (%rsp)\n addq $8, 24(%rsp)\n xor %eax, %eax\n iretq\n1: mov (%rsp), %rdi\n mov 8(%rsp), %rsi\n mov %cr2, %rdx\n mov 32(%rsp), %rcx\n and $~15, %rsp\n call badpf\n");
 extern u64 peek(volatile void *); extern u8 pf[];
 static struct { u16 lo, sel, attr, mid; u32 hi, zero; } idt[32] __attribute__((aligned(16)));
 static struct __attribute__((packed)) { u16 limit; void *at; } idtr = { sizeof idt - 1, idt };
@@ -77,6 +78,9 @@ static u64 flush_all(void) {
 #define NSLOT 1024
 #endif
 #define PRIVN 12
+#ifndef NOHV
+#define NOHV 0
+#endif
 #ifndef P_READ
 #define P_READ 400
 #define P_MOVE 520
@@ -124,7 +128,7 @@ static void shoot(u32 me, u64 va) {
 }
 static void complain(u32 me, const char *what, u64 va, u64 want, u64 got) {
     if (cpu_[me].bads++ > 6) return;
-    u64 a = (u64)peek((void *)va), pte = *ptep(va); invlpg(va); u64 b = (u64)peek((void *)va); u64 cr3; __asm__ volatile("mov %%cr3, %0" : "=r"(cr3)); setcr3(cr3); u64 d = (u64)peek((void *)va);
+    u64 a = (u64)peek((void *)va), pte = (u64)peek(ptep(va)); invlpg(va); u64 b = (u64)peek((void *)va); u64 cr3; __asm__ volatile("mov %%cr3, %0" : "=r"(cr3)); setcr3(cr3); u64 d = (u64)peek((void *)va);
     lock(&outlk); puts_("WRONG "); puts_(what); puts_(" cpu "); num(me); puts_(" va "); hexn(va); puts_("want "); hexn(want); puts_("got "); hexn(got); puts_("again "); hexn(a); puts_("pte "); hexn(pte); puts_("invlpg "); hexn(b); puts_("cr3 "); hexn(d); puts_("\n"); unlock(&outlk);
 }
 static void fill(u64 f, u64 tag, u32 me) { volatile u64 *p = P2V(f); for (int j = 0; j < 512; j += 2) { p[j] = tag; p[j + 1] = SV(rnd(me) % NSLOT) + (rnd(me) & 0xff0); } }
@@ -184,14 +188,20 @@ static void work(u32 me, u64 ticks) {
     }
     setcr3(0x200000);
 }
+// Wakes the other CPUs and fills the pool. Returns how many others there are.
+static u32 start_cpus(void) {
+    APIC[0xf0 / 4] = 0x1ff;
+    APIC[0x300 / 4] = 0xc4500; delay(30000000); APIC[0x300 / 4] = 0xc4608; delay(1000000); APIC[0x300 / 4] = 0xc4608;
+    delay(1500000000ULL); u32 n = ready; ncpus_ = n + 1; num(n + 1); puts_(" CPUs\n"); hvok = hv() && !NOHV; num(hvok); puts_(" hv\n"); cpu_[0].x = 77;
+    for (u32 i = 0; i < POOLUSE; i++) pool[poolh++] = (u32)((POOL0 >> 12) + i);
+    return n;
+}
+#ifndef TABLES
 void kmain(u32 me) {
     traps();
     { u32 a, d; __asm__ volatile("rdmsr" : "=a"(a), "=d"(d) : "c"(0xc0000080)); wrmsr(0xc0000080, (u64)d << 32 | a | 1); wrmsr(0xc0000081, (8ULL << 32) | (0x18ULL << 48)); wrmsr(0xc0000082, (u64)lstar); wrmsr(0xc0000084, 0x700); }
     if (me) { __atomic_fetch_add(&ready, 1, __ATOMIC_SEQ_CST); while (go != 9) __asm__ volatile("pause"); work(me, 0); __atomic_fetch_add(&ready, 100, __ATOMIC_SEQ_CST); for (;;) { poll(me); __asm__ volatile("pause"); } }
-    APIC[0xf0 / 4] = 0x1ff;
-    APIC[0x300 / 4] = 0xc4500; delay(30000000); APIC[0x300 / 4] = 0xc4608; delay(1000000); APIC[0x300 / 4] = 0xc4608;
-    delay(1500000000ULL); u32 n = ready; ncpus_ = n + 1; num(n + 1); puts_(" CPUs\n"); hvok = hv(); num(hvok); puts_(" hv\n"); cpu_[0].x = 77;
-    for (u32 i = 0; i < POOLUSE; i++) pool[poolh++] = (u32)((POOL0 >> 12) + i);
+    u32 n = start_cpus();
     uframe = fget(); for (int i = 0; i < 32; i++) ((volatile u8 *)P2V(uframe))[i] = ucode[i];
     for (u32 i = 0; i < NSLOT; i += 512) { u64 f = i ? fget() : 0x206000; for (int j = 0; j < 512; j++) P2V(f)[j] = 0; P2V(0x205000)[i >> 9] = f | 3; }
     setcr3(0x200000);
@@ -203,3 +213,4 @@ void kmain(u32 me) {
     for (u32 i = 0; i <= n; i++) { num(i); puts_(": cr3 "); num(cpu_[i].sw); puts_(" moved "); num(cpu_[i].remap); puts_(" reads "); num(cpu_[i].reads); puts_(" private "); num(cpu_[i].preads); puts_(" ring3 "); num(cpu_[i].ureads); puts_(" spaces "); num(cpu_[i].mk); puts_(" wrong "); num(cpu_[i].bads); puts_("\n"); all += cpu_[i].bads; }
     puts_(all ? "FAIL\n" : "PASS\n"); puts_("done\n"); outl(0xf4, 0); for (;;) __asm__ volatile("cli; hlt");
 }
+#endif

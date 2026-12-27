@@ -1,11 +1,11 @@
 #!/bin/zsh
 # test-page-tables.sh [QEMU] : do the engine and TCG agree on the page tables while several virtual CPUs change them?
-# Starts tools/test-page-tables/{kernel,spaces}.c side by side, on the QEMU in .build/qemu if none is given: with the engine, and once on TCG alone.
+# Starts tools/test-page-tables/{kernel,spaces,tables}.c side by side, on the QEMU in .build/qemu if none is given: with the engine, and once on TCG alone.
 set -uo pipefail
 root=${0:A:h:h}; src=$root/tools/test-page-tables; out=${WVM_BUILD:-$root/.build}/test-page-tables; qemu=${1:-${WVM_BUILD:-$root/.build}/qemu/qemu-system-x86_64}; fail=0; limit=60
 [[ -x $qemu ]] || { echo "skip  page tables on TCG and in the engine: no QEMU yet (./make.sh qemu)"; exit 0 }
 mkdir -p "$out"
-for k in kernel spaces; do
+for k in kernel spaces tables; do
   clang -target x86_64-unknown-none-elf -mcmodel=kernel -O2 -Wall -Werror -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone -mno-sse \
     -fno-asynchronous-unwind-tables -DSECS=30 -c "$src/$k.c" -o "$out/$k.o" && python3 -I "$src/link.py" "$out/$k.o" "$out/$k" > /dev/null || { echo "FAIL  page tables: the test kernel $k does not build"; exit 1 }
 done
@@ -17,7 +17,7 @@ run() { # KERNEL ENGINE CPUS
   # A QEMU whose virtual CPUs wait for each other for ever listens to no gentler signal.
   for (( i = 0; i < limit * 5; i++ )); do sleep 0.2; kill -0 $p 2>/dev/null || return 0; done; kill -9 $p 2>/dev/null
 }
-runs=("kernel 0 3" "kernel 1 3" "kernel 1 6" "spaces 1 3" "spaces 1 6")
+runs=("kernel 0 3" "kernel 1 3" "kernel 1 6" "spaces 1 3" "spaces 1 6" "tables 0 3" "tables 1 3" "tables 1 6")
 for r in $runs; do rm -f "$out/log-${r// /-}"; done
 for r in $runs; do run ${=r} & done; wait
 for r in $runs; do

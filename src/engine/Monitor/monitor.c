@@ -2481,6 +2481,45 @@ static inline bool chunk_64k_clean_ram(u64 base_gpa) {
     return (p[0] & mask) == want && (p[1] & mask) == want;
 }
 
+// Another CPU may have set an accessed bit since. One that was cleared since has to be set anew before the mapping goes into the shadow.
+static inline bool entry_still_valid(u64 cur, u64 read) {
+    return !((cur ^ read) & ~X_A) && !(read & ~cur & X_A);
+}
+static inline bool walk_still_valid(const Walk *w) {
+    if (w->walk_mode == 2) {
+        for (int l = 1; l >= w->leaf_level; l--) {
+            u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
+            if (!entry_still_valid(cur, (u32)w->read[l]))
+                return false;
+        }
+        return true;
+    }
+    if (w->walk_mode == 1) {
+        if (__atomic_load_n(w->chain[2], __ATOMIC_ACQUIRE) != w->read[2])
+            return false;
+        for (int l = 1; l >= w->leaf_level; l--) {
+            if (!entry_still_valid(__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE), w->read[l]))
+                return false;
+        }
+        return true;
+    }
+    for (int l = 3; l >= w->leaf_level; l--) {
+        if (!entry_still_valid(__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE), w->read[l]))
+            return false;
+    }
+    return true;
+}
+
+// The guest table that the shadow table below an entry of the given level copies: what the walk read, as the live entry may be gone already. ~0 below a large
+// page, where there is none: that one is a fracture.
+static inline u64 mirrored_table(const View *v, const Walk *w, int level) {
+    if (w->walk_mode == 1) // pae32
+        return level == 3 ? ~0ULL : level == 2 ? w->read[2] & X_ADDR : w->leaf_level == 0 ? w->read[1] & X_ADDR : ~0ULL;
+    if (w->walk_mode == 2) // nonpae32
+        return level == 3 ? ~0ULL : level == 2 ? v->cr3 & 0xfffff000ULL : w->leaf_level == 0 ? w->read[1] & 0xfffff000ULL : ~0ULL;
+    return level > w->leaf_level ? w->read[level] & X_ADDR : ~0ULL;
+}
+
 static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u64 **parent_out) {
     if (w->walk_mode != 0)
         va = (u32)va;
@@ -2500,27 +2539,19 @@ static u64 *shadow_slot(View *v, u64 va, const Walk *w, int leaf_level_target, u
             tlbi_va(view_asid(vi), va & ~0x1fffffULL);
             c->stat_hp_2m_splits++;
         }
+        u64 gt = mirrored_table(v, w, level);
+        if (is_table_desc(*e) && desc[pool_index((void *)IPA_TO_VA(*e & PTE_ADDR))].guest_table != gt) {
+            // The copy of a table that is not there any more. The guest changed the entry while the table with it in was not yet protected, so no store trapped and
+            // dropped this. What is filled in here would come from the new table, and nothing would ever drop it when the guest changes that: the program goes
+            // on through mappings that are gone, into frames that others have by now. Windows lost page tables that way, with a blue screen.
+            u32 why = zap_why;
+            zap_why = KILL_PT_TABLE;
+            zap_entry(e, &desc[pool_index(t)]);
+            zap_why = why;
+            __asm__ volatile("dsb ishst\n tlbi aside1is, %0\n dsb ish\n isb" : : "r"((u64)view_asid(vi) << 48));
+        }
         if (!(*e & 1)) {
             int child = level - 1;
-            // The child mirrors the guest table this entry points at. Below a large page there is none: it is a fracture.
-            u64 gt;
-            if (w->walk_mode == 1) { // pae32
-                if (level == 3)
-                    gt = ~0ULL;
-                else if (level == 2)
-                    gt = w->read[2] & X_ADDR;
-                else
-                    gt = w->leaf_level == 0 ? (w->read[1] & X_ADDR) : ~0ULL;
-            } else if (w->walk_mode == 2) { // nonpae32
-                if (level == 3)
-                    gt = ~0ULL;
-                else if (level == 2)
-                    gt = v->cr3 & 0xfffff000ULL;
-                else
-                    gt = w->leaf_level == 0 ? (w->read[1] & 0xfffff000ULL) : ~0ULL;
-            } else {
-                gt = level > w->leaf_level ? (w->read[level] & X_ADDR) : ~0ULL; // what the walk read: the live entry may be gone already
-            }
             u64 mask = ~((1ULL << (12 + 9 * (child + 1))) - 1);
             u64 base = va & mask;
             u32 idx = pool_alloc(vi, (u32)child, gt, base);
@@ -2690,6 +2721,31 @@ static u64 *shadow_install(View *v, u64 va, const Walk *w, bool want_write) {
     if (writable && !was_rw && gpa < c->ram_size && !(pi & PI_DIRECT)) // nothing write-protects these, and there can be far more than rmap holds
         rmap_add(gpa, slot);
     return slot;
+}
+
+// shadow_install for a table that may change at any time. Returns 0 when a guest table only came under protection here: what was read of it before does not count,
+// so the mapping is out again, and the access faults anew and reads the table again.
+static u64 *shadow_install_protected(View *v, u64 va, const Walk *w, bool want_write) {
+    me->tracked_new = false;
+    u64 *installed = shadow_install(v, va, w, want_write);
+    if (!smp || !me->tracked_new)
+        return installed;
+    u32 asid = view_asid((u32)(v - views));
+    u64 old = *installed;
+    if (is_block_desc(old)) {
+        if ((old & AP_RO) == AP_RW && (old & PTE_ADDR) < c->ram_size)
+            rmap2m_remove(old & PTE_ADDR, installed);
+        *installed = 0;
+        tlbi_va(asid, va & ~0x1fffffULL);
+    } else if ((old & 1) && (old & PTE_CONT)) {
+        break_cont_group(installed, &desc[pool_index(installed)], true);
+    } else {
+        if ((old & 1) && (old & AP_RO) == AP_RW)
+            rmap_remove(old & PTE_ADDR, installed);
+        *installed = old & PTE_X_MARK;
+        tlbi_va(asid, va);
+    }
+    return 0;
 }
 
 static void track_root(View *v, u64 va, const Walk *w) {
@@ -2954,8 +3010,17 @@ static void shared_mark(int row, u64 va, View *v) {
             return; // the block's own page is gone from under it: its next use faults
     }
     k->keeper = 1; // keepers_release_stale may have released it, and its slot may hold a new view since
-    track_root(k, va, &own);
-    mark_x_slot(k, va, &own);
+    for (;;) {
+        track_root(k, va, &own);
+        mark_x_slot(k, va, &own);
+        if (!smp || walk_still_valid(&own))
+            return;
+        walk_any_tables = true; // a table changed just before it was protected: the mark goes into the one there now
+        own = x86_walk(k->cr3, va, 0, false);
+        walk_any_tables = false;
+        if (shared_domain_of_walk(&own, va, directory) != directory)
+            return;
+    }
 }
 
 // Zaps every entry of view k's shadow while it is still a keeper, so that each code mark it carries takes its translations with it.
@@ -3141,11 +3206,11 @@ static bool translate_register_concurrent(View *v, u64 rip, const Walk *w, int s
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
-    if (!now.ok || (now.gpa & ~0xfffULL) != (f0 & ~1ULL))
+    if (!now.ok || (now.gpa & ~0xfffULL) != (f0 & ~1ULL) || !walk_still_valid(w)) // the marks went into the tables that w came through
         goto out;
     if (f1) {
         Walk next = x86_walk(c->cr3, next_va, 16 | (c->cpl == 3 ? 4 : 0), false);
-        if (!next.ok || (next.gpa & ~0xfffULL) != (f1 & ~1ULL))
+        if (!next.ok || (next.gpa & ~0xfffULL) != (f1 & ~1ULL) || !walk_still_valid(&w2))
             goto out;
     }
     done = true;
@@ -3303,6 +3368,11 @@ again:;
         }
         goto again;
     }
+    if (smp && !walk_still_valid(&w)) { // from before the host's work: the marks go into the tables that are there now
+        Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
+        if (now.ok && (now.gpa & ~0xfffULL) == (tr_f0 & ~1ULL))
+            w = now;
+    }
     track_root(v, rip, &w);
     if (shared >= 0) { // this view just needs its own path built, so that a change to its slot above the directory reaches zap_entry
         shadow_slot(v, rip, &w, 0, 0);
@@ -3342,7 +3412,7 @@ again:;
         // The host read tables with nothing protecting them, and a frame's mark may have gone since. From here a store or remap finds this block, and anything earlier
         // shows now: look again, and if it moved or the frame needed marking again, what was translated may be stale.
         Walk now = x86_walk(c->cr3, rip, 16 | (c->cpl == 3 ? 4 : 0), true);
-        bool moved = !now.ok || (now.gpa & ~0xfffULL) != (tr_f0 & ~1ULL);
+        bool moved = !now.ok || (now.gpa & ~0xfffULL) != (tr_f0 & ~1ULL) || !walk_still_valid(&w); // the last: another table leads there, and the mark is not in it
         if (tr_f1) { // a block that runs onto the next page
             u64 next_va = (rip & ~0xfffULL) + 4096;
             if (is_legacy32())
@@ -4426,35 +4496,6 @@ static inline void mmu_observe_store(u32 kind, u64 before, u64 after) {
     c->stat_mmu_store_unchanged[kind] += before == after;
 }
 
-// Another CPU may have set an accessed bit since. One that was cleared since has to be set anew before the mapping goes into the shadow.
-static inline bool entry_still_valid(u64 cur, u64 read) {
-    return !((cur ^ read) & ~X_A) && !(read & ~cur & X_A);
-}
-static inline bool walk_still_valid(const Walk *w) {
-    if (w->walk_mode == 2) {
-        for (int l = 1; l >= w->leaf_level; l--) {
-            u32 cur = __atomic_load_n((const u32 *)w->chain[l], __ATOMIC_ACQUIRE);
-            if (!entry_still_valid(cur, (u32)w->read[l]))
-                return false;
-        }
-        return true;
-    }
-    if (w->walk_mode == 1) {
-        if (__atomic_load_n(w->chain[2], __ATOMIC_ACQUIRE) != w->read[2])
-            return false;
-        for (int l = 1; l >= w->leaf_level; l--) {
-            if (!entry_still_valid(__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE), w->read[l]))
-                return false;
-        }
-        return true;
-    }
-    for (int l = 3; l >= w->leaf_level; l--) {
-        if (!entry_still_valid(__atomic_load_n(w->chain[l], __ATOMIC_ACQUIRE), w->read[l]))
-            return false;
-    }
-    return true;
-}
-
 static inline void hybrid_apic_tpr_write(u32 new_tpr) {
     new_tpr &= 0xffu;
     if (__atomic_load_n(&c->hybrid_apic_vapic, __ATOMIC_ACQUIRE)) {
@@ -4705,6 +4746,15 @@ static bool handle_data_abort_fill_concurrent(View *v, u64 far, const Walk *w_in
             mon_read_unlock();
             return true; // retry guest access
         }
+    }
+    // The tables on the way have to be copies of the ones this walk went through, see shadow_slot, which puts it right.
+    u64 l1_now = *l1_slot;
+    if (d2->guest_table != mirrored_table(v, wp, 3) || d1->guest_table != mirrored_table(v, wp, 2) ||
+        (is_table_desc(l1_now) && desc[pool_index((void *)IPA_TO_VA(l1_now & PTE_ADDR))].guest_table != mirrored_table(v, wp, 1))) {
+        pt_locks_release_all();
+        mirror_lock_release();
+        mon_read_unlock();
+        return false;
     }
 
     u64 gpa = wp->gpa & ~0xfffULL;
@@ -5916,7 +5966,7 @@ static void handle_data_abort(bool lower) {
                 hostcall(HC_SMC);
                 fex_unspill_state();
                 reset_all_return_stacks();
-                shadow_install(v, far, &w, true);
+                shadow_install_protected(v, far, &w, true);
                 tlbi_va(view_asid(c->view), far);
                 mon_unlock();
                 if (from_t2)
@@ -5972,7 +6022,7 @@ static void handle_data_abort(bool lower) {
         hostcall(HC_SMC);
         fex_unspill_state();
         reset_all_return_stacks();
-        shadow_install(v, far, &w, true);
+        shadow_install_protected(v, far, &w, true);
         tlbi_va(view_asid(c->view), far);
         if (smp)
             __atomic_store_n(&me->smc_held, gpa + 1, __ATOMIC_RELEASE);
@@ -6140,23 +6190,8 @@ static void handle_data_abort(bool lower) {
         mon_unlock();
         return;
     }
-    me->tracked_new = false;
-    u64 *installed = shadow_install(v, far, &w, write);
-    if (smp && me->tracked_new) { // Protected now: drop what was read before it and let the access fault again, which reads the table again.
-        u64 old = *installed;
-        if (is_block_desc(old)) {
-            if ((old & AP_RO) == AP_RW && (old & PTE_ADDR) < c->ram_size)
-                rmap2m_remove(old & PTE_ADDR, installed);
-            *installed = 0;
-            tlbi_va(view_asid(c->view), far & ~0x1fffffULL);
-        } else if ((old & 1) && (old & PTE_CONT)) {
-            break_cont_group(installed, &desc[pool_index(installed)], true);
-        } else {
-            if ((old & 1) && (old & AP_RO) == AP_RW)
-                rmap_remove(old & PTE_ADDR, installed);
-            *installed = old & PTE_X_MARK;
-            tlbi_va(view_asid(c->view), far);
-        }
+    u64 *installed = shadow_install_protected(v, far, &w, write);
+    if (!installed) {
         mon_unlock();
         return;
     }
